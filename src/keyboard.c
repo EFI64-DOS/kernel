@@ -159,6 +159,11 @@ static CHAR8 KbdTranslateScanCode(UINT8 ScanCode) {
 
     CHAR8 Ch = (held[KBD_LSHIFT] || held[KBD_RSHIFT]) ? mScanCodeSet1Shift[ScanCode] : mScanCodeSet1[ScanCode];
 
+    // Console shortcuts use ASCII control codes. Raw key events stay unchanged.
+    if ((held[KBD_LCTRL] || held[KBD_RCTRL]) &&
+        ((Ch >= 'a' && Ch <= 'z') || (Ch >= 'A' && Ch <= 'Z')))
+        return Ch & 0x1f;
+
     // Apply Caps Lock to alphabetic characters
     if (mCapsLock && Ch >= 'a' && Ch <= 'z') {
         Ch = (CHAR8)(Ch - ('a' - 'A'));
