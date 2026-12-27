@@ -1,3 +1,4 @@
+#include "ip_stack.h"
 #include <keyboard.h>
 #include <serial.h>
 #include "font.h"
@@ -398,7 +399,11 @@ size_t ConsoleReadLine(char *buf, size_t maxLen) {
     size_t count = 0;
 
     while (1) {
-        CHAR8 c = KbdGetChar();
+        CHAR8 c;
+        while (!KbdTryGetChar(&c)) {
+            IpPoll();
+            ThreadYield();
+        }
 
         if (c == '\b') {
             if (count > 0) {

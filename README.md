@@ -13,10 +13,12 @@ and polled Ethernet drivers. Run `net` to open the adapters and `net off` to
 release them. See [network time](https://github.com/EFI64-DOS/system#network-time)
 for shell configuration.
 
-Kernel callers can use [NtpQuery](include/ntp.h) to obtain a UTC sample on
-a selected adapter. It returns zero on success or a negative errno and leaves
-the clock unchanged. Serialize access to the adapter while the query consumes
-its RX queue. The shell applies a successful sample with `ClockSetRealtime`.
+The sibling [lwIP port](https://github.com/EFI64-DOS/lwip) handles DHCP, DNS
+and IPv4. Run `ntp pool.ntp.org` to acquire a lease, resolve the hostname
+and synchronize. Kernel callers can use [NtpQueryHost](include/ntp.h) for a
+UTC sample or `NtpQuery` for explicit IPv4 settings. Both return zero on
+success or a negative errno and leave the clock unchanged. Serialize access
+to the stack and poll it from one cooperative context. The shell applies a successful sample with `ClockSetRealtime`.
 `ClockHasTimeSample()` records whether a sample has been applied since boot.
 It makes no guarantee about the age or authenticity of the sample.
 

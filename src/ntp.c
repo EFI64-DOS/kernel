@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* One-shot SNTP over untagged Ethernet. Owns the selected RX queue during
- * the exchange. The response is correlated with the request, not authenticated. */
+/* One-shot SNTP. Replies are correlated with the request, not authenticated. */
 #include "ntp.h"
 #include "clock.h"
-#include "net.h"
+#include "ip_stack.h"
+#include "lwip/udp.h"
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
@@ -12,16 +12,9 @@
 
 #define SECOND 1000000000ULL
 #define NTP_EPOCH 2208988800ULL
-#define UDP_SIZE (8 + 48)
-#define IP_SIZE (20 + UDP_SIZE)
 
 typedef struct {
-    unsigned adapter;
-    uint32_t local, server, hop;
-    const uint8_t *mac;
-    uint8_t peer[6];
-    uint16_t port;
-    uint64_t sent;
+    uint64_t sent, sample;
     uint8_t stamp[8];
 } Query;
 
@@ -49,99 +42,13 @@ static uint64_t nowNs(clockid_t id) {
     return (uint64_t)ts.tv_sec * SECOND + ts.tv_nsec;
 }
 
-/* All supported headers and payloads have even length. */
-static uint16_t checksum(const uint8_t *p, unsigned len, uint32_t sum) {
-    for (unsigned i = 0; i < len; i += 2) sum += read16(p + i);
-    while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
-    return (uint16_t)~sum;
-}
-
-static uint16_t udpChecksum(const uint8_t *ip) {
-    uint32_t sum = 17 + UDP_SIZE;
-    for (unsigned i = 12; i < 20; i += 2) sum += read16(ip + i);
-    return checksum(ip + 20, UDP_SIZE, sum);
-}
-
-static int sendArp(const Query *q, const uint8_t *target) {
-    uint8_t frame[42] = {0};
-    if (target) {
-        memcpy(frame, target, 6);
-        memcpy(frame + 32, target, 6);
-    } else {
-        memset(frame, 0xff, 6);
-    }
-    memcpy(frame + 6, q->mac, 6);
-    put16(frame + 12, 0x0806);
-    put16(frame + 14, 1);
-    put16(frame + 16, 0x0800);
-    frame[18] = 6;
-    frame[19] = 4;
-    put16(frame + 20, target ? 2 : 1);
-    memcpy(frame + 22, q->mac, 6);
-    put32(frame + 28, q->local);
-    put32(frame + 38, q->hop);
-    return NetSend(q->adapter, frame, sizeof(frame));
-}
-
-static int handleArp(Query *q, const uint8_t *f) {
-    if (read32(f + 14) != 0x00010800 || read16(f + 18) != 0x0604 ||
-        read32(f + 28) != q->hop || read32(f + 38) != q->local ||
-        (f[6] & 1) || memcmp(f + 6, f + 22, 6)) return 0;
-    if (read16(f + 20) == 1) {
-        sendArp(q, f + 6);
-    } else if (read16(f + 20) == 2 && !memcmp(f, q->mac, 6) &&
-               !memcmp(f + 32, q->mac, 6)) {
-        memcpy(q->peer, f + 6, 6);
-        return 1;
-    }
-    return 0;
-}
-
-static int sendRequest(Query *q) {
-    uint8_t frame[14 + IP_SIZE] = {0};
-    uint8_t *ip = frame + 14, *udp = ip + 20, *ntp = udp + 8;
-    memcpy(frame, q->peer, 6);
-    memcpy(frame + 6, q->mac, 6);
-    put16(frame + 12, 0x0800);
-    ip[0] = 0x45;
-    put16(ip + 2, IP_SIZE);
-    put16(ip + 6, 0x4000);
-    ip[8] = 64;
-    ip[9] = 17;
-    put32(ip + 12, q->local);
-    put32(ip + 16, q->server);
-    put16(ip + 10, checksum(ip, 20, 0));
-
-    q->sent = nowNs(CLOCK_MONOTONIC);
-    q->port = 49152 + (q->sent & 0x3fff);
-    put16(udp, q->port);
-    put16(udp + 2, 123);
-    put16(udp + 4, UDP_SIZE);
-    ntp[0] = 0x23; /* v4 client */
-    uint64_t now = nowNs(CLOCK_REALTIME);
-    put32(ntp + 40, now / SECOND + NTP_EPOCH);
-    put32(ntp + 44, ((now % SECOND) << 32) / SECOND);
-    memcpy(q->stamp, ntp + 40, 8);
-    uint16_t sum = udpChecksum(ip);
-    put16(udp + 6, sum ? sum : 0xffff);
-    return NetSend(q->adapter, frame, sizeof(frame));
-}
-
 /* Unsigned subtraction maps the 2036 NTP rollover into Unix years 1970-2106. */
 static uint64_t timestamp(const uint8_t *p) {
     uint32_t seconds = read32(p) - (uint32_t)NTP_EPOCH;
     return seconds * SECOND + ((read32(p + 4) * SECOND) >> 32);
 }
 
-static int parseReply(const Query *q, const uint8_t *f, uint64_t *sample) {
-    const uint8_t *ip = f + 14, *udp = ip + 20, *ntp = udp + 8;
-    if (memcmp(f, q->mac, 6) || memcmp(f + 6, q->peer, 6) ||
-        ip[0] != 0x45 || read16(ip + 2) != IP_SIZE || (read16(ip + 6) & 0xbfff) ||
-        ip[9] != 17 || checksum(ip, 20, 0) ||
-        read32(ip + 12) != q->server || read32(ip + 16) != q->local ||
-        read16(udp) != 123 || read16(udp + 2) != q->port ||
-        read16(udp + 4) != UDP_SIZE || (read16(udp + 6) && udpChecksum(ip)))
-        return 0;
+static int parseReply(const Query *q, const uint8_t *ntp, uint64_t *sample) {
     unsigned version = (ntp[0] >> 3) & 7;
     if ((ntp[0] & 7) != 4 || (version != 3 && version != 4) ||
         (ntp[0] >> 6) == 3 || !ntp[1] || ntp[1] > 15 ||
@@ -158,22 +65,18 @@ static int parseReply(const Query *q, const uint8_t *f, uint64_t *sample) {
     return 1;
 }
 
-static int waitReply(Query *q, uint64_t *sample, uint64_t timeout) {
-    uint8_t frame[NET_FRAME_MAX];
-    uint64_t start = nowNs(CLOCK_MONOTONIC);
-    while (nowNs(CLOCK_MONOTONIC) - start < timeout) {
-        NetPoll();
-        int len = NetReceive(q->adapter, frame, sizeof(frame));
-        if (len < 0) return len;
-        if (!len) {
-            usleep(1000);
-        } else if (len >= 42 && read16(frame + 12) == 0x0806) {
-            if ((!sample || read16(frame + 20) == 1) && handleArp(q, frame)) return 0;
-        } else if (sample && len >= 14 + IP_SIZE && read16(frame + 12) == 0x0800) {
-            if (parseReply(q, frame, sample)) return 0;
-        }
-    }
-    return -ETIMEDOUT;
+/* The connected PCB filters the remote IP and port. lwIP handles framing,
+ * routing, neighbor resolution, IP and UDP length and checksum checks. */
+static void receive(void *arg, struct udp_pcb *pcb, struct pbuf *p,
+                    const ip_addr_t *addr, u16_t port) {
+    (void)pcb;
+    (void)addr;
+    Query *q = arg;
+    uint8_t reply[48];
+    if (!q->sample && port == 123 && p->tot_len == sizeof(reply) &&
+        pbuf_copy_partial(p, reply, sizeof(reply), 0) == sizeof(reply))
+        parseReply(q, reply, &q->sample);
+    pbuf_free(p);
 }
 
 static int unicast(uint32_t ip) {
@@ -181,25 +84,58 @@ static int unicast(uint32_t ip) {
     return first && first != 127 && first < 224;
 }
 
+static int queryServer(uint32_t server, uint64_t *unix_ns) {
+    if (!unicast(server)) return -EINVAL;
+    ip_addr_t addr = { lwip_htonl(server) };
+    struct udp_pcb *pcb = udp_new();
+    if (!pcb) return -ENOMEM;
+    Query q = {0};
+    int rc = -EIO;
+    if (udp_connect(pcb, &addr, 123) != ERR_OK) goto done;
+    udp_recv(pcb, receive, &q);
+    struct pbuf *p = pbuf_alloc(PBUF_TRANSPORT, 48, PBUF_RAM);
+    if (!p) { rc = -ENOMEM; goto done; }
+    uint8_t *request = p->payload;
+    memset(request, 0, 48);
+    request[0] = 0x23;
+    q.sent = nowNs(CLOCK_MONOTONIC);
+    uint64_t now = nowNs(CLOCK_REALTIME);
+    put32(request + 40, now / SECOND + NTP_EPOCH);
+    put32(request + 44, ((now % SECOND) << 32) / SECOND);
+    memcpy(q.stamp, request + 40, 8);
+    err_t result = udp_send(pcb, p);
+    pbuf_free(p);
+    if (result != ERR_OK) goto done;
+    rc = -ETIMEDOUT;
+    while (nowNs(CLOCK_MONOTONIC) - q.sent < 4 * SECOND) {
+        IpPoll();
+        if (q.sample) {
+            *unix_ns = q.sample;
+            rc = 0;
+            break;
+        }
+        usleep(1000);
+    }
+done:
+    udp_remove(pcb);
+    return rc;
+}
+
 int NtpQuery(unsigned adapter, uint32_t local, uint32_t server, uint32_t gateway,
              uint64_t *unix_ns) {
     if (!unix_ns || !unicast(local) || !unicast(server) || server == local ||
         (gateway && (!unicast(gateway) || gateway == local))) return -EINVAL;
-    if (adapter >= NetInit()) return -ENODEV;
-    Query q = { .adapter = adapter, .local = local, .server = server,
-                .hop = gateway ? gateway : server, .mac = NetGetInfo(adapter)->mac };
-    for (unsigned attempt = 0; attempt < 3; attempt++) {
-        NetPoll();
-        int rc = sendArp(&q, NULL);
-        if (rc) return rc;
-        rc = waitReply(&q, NULL, SECOND);
-        if (rc == -ETIMEDOUT) continue;
-        if (rc) return rc;
-        rc = sendRequest(&q);
-        if (rc) return rc;
-        return waitReply(&q, unix_ns, 3 * SECOND);
-    }
-    return -EHOSTUNREACH;
+    int rc = IpStatic(adapter, local, gateway);
+    return rc ? rc : queryServer(server, unix_ns);
+}
+
+int NtpQueryHost(unsigned adapter, const char *host, uint64_t *unix_ns) {
+    if (!host || !*host || !unix_ns) return -EINVAL;
+    int rc = IpDhcp(adapter);
+    if (rc) return rc == -ETIMEDOUT ? -ENETUNREACH : rc;
+    uint32_t server;
+    if (IpResolve(host, &server)) return -EHOSTUNREACH;
+    return queryServer(server, unix_ns);
 }
 
 static const char *skipSpaces(const char *p) {
@@ -229,17 +165,32 @@ void NtpCommand(const char *args) {
     uint32_t server, local, gateway = 0;
     args = skipSpaces(args);
     if (*args) {
-        if (!parseIp(&args, &server) || !parseIp(&args, &local) ||
-            (*args && !parseIp(&args, &gateway)) || *args) {
-            printf("Usage: ntp SERVER_IP LOCAL_IP [GATEWAY_IP]\n");
+        char host[254];
+        size_t len = strcspn(args, " \t");
+        if (len >= sizeof(host)) {
+            printf("NTP hostname too long\n");
             return;
         }
+        memcpy(host, args, len);
+        host[len] = 0;
+        const char *rest = skipSpaces(args + len);
         uint64_t sample;
-        int rc = NtpQuery(0, local, server, gateway, &sample);
+        int rc;
+        if (*rest) {
+            if (!parseIp(&args, &server) || !parseIp(&args, &local) ||
+                (*args && !parseIp(&args, &gateway)) || *args) {
+                printf("Usage: ntp HOST or ntp SERVER_IP LOCAL_IP [GATEWAY_IP]\n");
+                return;
+            }
+            rc = NtpQuery(0, local, server, gateway, &sample);
+        } else {
+            rc = NtpQueryHost(0, host, &sample);
+        }
         if (rc) {
             printf("NTP failed (%s), clock unchanged\n",
                    rc == -ENODEV ? "no NIC" : rc == -EINVAL ? "invalid address" :
-                   rc == -EHOSTUNREACH ? "ARP timeout" : rc == -ETIMEDOUT ?
+                   rc == -ENETUNREACH ? "DHCP timeout" :
+                   rc == -EHOSTUNREACH ? "DNS lookup failed" : rc == -ETIMEDOUT ?
                    "no valid server reply" : "network error");
             return;
         }

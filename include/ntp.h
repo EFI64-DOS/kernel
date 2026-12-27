@@ -7,4 +7,6 @@
  * Success returns a UTC sample in Unix nanoseconds, without setting the clock. */
 int NtpQuery(unsigned adapter, uint32_t local, uint32_t server, uint32_t gateway,
              uint64_t *unix_ns);
+/* Acquire or reuse DHCP, resolve a hostname or numeric IPv4 address, then query. */
+int NtpQueryHost(unsigned adapter, const char *host, uint64_t *unix_ns);
 void NtpCommand(const char *args);
