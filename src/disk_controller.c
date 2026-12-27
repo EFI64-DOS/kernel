@@ -3,6 +3,7 @@
 //
 
 #include "disk_controller.h"
+#include <efi64dos/pci.h>
 #include <string.h>
 #include <serial.h>
 
@@ -14,36 +15,6 @@ static inline UINT16 inw(UINT16 port) {
 
 static inline void outw(UINT16 port, UINT16 val) {
     __asm__ __volatile__("outw %0, %1" : : "a"(val), "Nd"(port));
-}
-
-static inline UINT32 inl(UINT16 port) {
-    UINT32 ret;
-    __asm__ __volatile__("inl %1, %0" : "=a"(ret) : "Nd"(port));
-    return ret;
-}
-
-static inline void outl(UINT16 port, UINT32 val) {
-    __asm__ __volatile__("outl %0, %1" : : "a"(val), "Nd"(port));
-}
-
-static UINT32 PciRead32(UINT8 bus, UINT8 slot, UINT8 func, UINT8 offset) {
-    UINT32 addr = (1U << 31)
-                | ((UINT32)bus  << 16)
-                | ((UINT32)slot << 11)
-                | ((UINT32)func << 8)
-                | (offset & 0xFC);
-    outl(PCI_CONFIG_ADDR, addr);
-    return inl(PCI_CONFIG_DATA);
-}
-
-static void PciWrite32(UINT8 bus, UINT8 slot, UINT8 func, UINT8 offset, UINT32 val) {
-    UINT32 addr = (1U << 31)
-                | ((UINT32)bus  << 16)
-                | ((UINT32)slot << 11)
-                | ((UINT32)func << 8)
-                | (offset & 0xFC);
-    outl(PCI_CONFIG_ADDR, addr);
-    outl(PCI_CONFIG_DATA, val);
 }
 
 #define MAX_DISKS 24
@@ -412,19 +383,21 @@ BOOLEAN DiskControllerInit(VOID) {
     for (UINT8 bus = 0; bus < 8; bus++) {
         for (UINT8 slot = 0; slot < 32; slot++) {
             for (UINT8 func = 0; func < 8; func++) {
-                UINT32 id = PciRead32(bus, slot, func, 0x00);
+                UINT16 bdf = (bus << 8) | (slot << 3) | func;
+                UINT32 id = PciReadConfig(bdf, 0x00);
                 UINT16 vendor = (UINT16)(id & 0xFFFF);
                 if (vendor == 0xFFFF) {
                     if (func == 0) break;
                     continue;
                 }
-                UINT32 classReg = PciRead32(bus, slot, func, 0x08);
+                UINT32 classReg = PciReadConfig(bdf, 0x08);
                 UINT8 baseClass = (UINT8)(classReg >> 24);
                 UINT8 subClass  = (UINT8)(classReg >> 16);
-                UINT32 cmd = PciRead32(bus, slot, func, 0x04);
-                PciWrite32(bus, slot, func, 0x04, cmd | 0x07);
-                if (baseClass == 0x01 && subClass == 0x06) {
-                    UINT32 bar5 = PciRead32(bus, slot, func, 0x24);
+                if (baseClass != 0x01) continue;
+                UINT32 cmd = PciReadConfig(bdf, 0x04);
+                PciSetCommand(bdf, cmd | 0x07);
+                if (subClass == 0x06) {
+                    UINT32 bar5 = PciReadConfig(bdf, 0x24);
                     UINT64 abar = (UINT64)(bar5 & 0xFFFFFFF0);
                     if (abar) AhciInitPort(abar);
                 }

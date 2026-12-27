@@ -6,6 +6,20 @@ The kernel mounts FAT and [EFS](https://github.com/EFI64-DOS/efs) volumes on DOS
 
 The boot EFS is mounted first as `C:`. The built-in [installer](https://github.com/EFI64-DOS/installer) uses the PDCursesMod port and kernel disk drivers. Select the install menu option or run `install`. See the [partitioning and installation guide](https://github.com/EFI64-DOS/system#install-efi64-dos) before changing a disk.
 
+## Ethernet and time
+
+The [net repository](https://github.com/EFI64-DOS/net) supplies the PCI HAL
+and polled Ethernet drivers. Run `net` to open the adapters and `net off` to
+release them. See [network time](https://github.com/EFI64-DOS/system#network-time)
+for shell configuration.
+
+Kernel callers can use [NtpQuery](include/ntp.h) to obtain a UTC sample on
+a selected adapter. It returns zero on success or a negative errno and leaves
+the clock unchanged. Serialize access to the adapter while the query consumes
+its RX queue. The shell applies a successful sample with `ClockSetRealtime`.
+`ClockHasTimeSample()` records whether a sample has been applied since boot.
+It makes no guarantee about the age or authenticity of the sample.
+
 ## Workspace build
 
 This repository is part of the [EFI64-DOS organization](https://github.com/EFI64-DOS). Follow the [workspace clone instructions](https://github.com/EFI64-DOS/system#clone-the-workspace) and [build prerequisites](https://github.com/EFI64-DOS/system#build). Keep `kernel/` alongside `system/` and run the following commands from their parent directory.

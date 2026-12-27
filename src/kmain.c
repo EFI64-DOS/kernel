@@ -1,3 +1,6 @@
+#include "net.h"
+#include "ntp.h"
+#include "clock.h"
 #include <stdlib.h>
 #include "iso9660.h"
 #include <stdio.h>
@@ -18,7 +21,6 @@
 #include "thread.h"
 
 #include "installer.h"
-extern void ClockInit(void);
 extern int RunDosProgram(int argc, char **argv);
 extern const char *GetCurrentWorkingDir(void);
 extern volatile BOOLEAN gInEmu2; // Expose from syscalls.c
@@ -348,10 +350,14 @@ int KernelShell(const BootInfo *info) {
             printf("%s\n", line[4] ? line + 5 : "");
         } else if (!strcasecmp(line, "ver")) {
             printf("EFI64-DOS Version 0.1 (x86_64 Native)\n");
+        } else if (!strcasecmp(line, "ntp") || !strncasecmp(line, "ntp ", 4)) {
+            NtpCommand(line + (line[3] ? 4 : 3));
+        } else if (!strcasecmp(line, "net") || !strncasecmp(line, "net ", 4)) {
+            NetCommand(line + (line[3] ? 4 : 3));
         } else if (!strcasecmp(line, "install")) {
             RunInstaller();
         } else if (!strcasecmp(line, "help")) {
-            printf("Available commands: ver, help, install, cls, echo, dir [path], type, copy, mkdir, del, ren, cd, C:, D:, dos, java, cpu [386|486], video [vga|voodoo3], bootc [rw]\n");
+            printf("Available commands: ver, help, net [test|off], ntp [server local [gateway]], install, cls, echo, dir [path], type, copy, mkdir, del, ren, cd, C:, D:, dos, java, cpu [386|486], video [vga|voodoo3], bootc [rw]\n");
         } else if (!strncasecmp(line, "video", 5) && (!line[5] || line[5] == ' ')) {
             if (!strcasecmp(line, "video voodoo3")) v3_enabled = 1;
             else if (!strcasecmp(line, "video vga")) v3_enabled = 0;
@@ -422,6 +428,7 @@ int KernelShell(const BootInfo *info) {
             printf("%s", GetCurrentWorkingDir());
             printf("\n");
         } else if (!strcasecmp(line, "exit")) {
+            NetShutdown();
             printf("Bye!");
             break;
         } else if (strncasecmp(line, "java", 4) == 0 && (line[4] == '\0' || line[4] == ' ' || line[4] == '\t')) {

@@ -3,9 +3,6 @@
 
 #include <efi/efi.h>
 
-#define PCI_CONFIG_ADDR 0xCF8
-#define PCI_CONFIG_DATA 0xCFC
-
 typedef enum _DiskBusType {
     DISK_BUS_NONE = 0,
     DISK_BUS_IDE_PIO,

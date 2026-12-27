@@ -11,10 +11,10 @@ target_compile_options(kernel_platform INTERFACE ${COMMON_CFLAGS} -mcmodel=small
     $<$<COMPILE_LANGUAGE:CXX>:-include ${CMAKE_CURRENT_SOURCE_DIR}/../avian/include/avian_compat.h -fno-exceptions -fno-rtti -fno-threadsafe-statics>)
 
 set_source_files_properties(src/fs.c src/basic_io.c PROPERTIES COMPILE_OPTIONS "-O2")
-set_source_files_properties(src/clock.c PROPERTIES COMPILE_DEFINITIONS "${NEWLIB_CLOCK_FEATURES}")
+set_source_files_properties(src/clock.c src/ntp.c PROPERTIES COMPILE_DEFINITIONS "${NEWLIB_CLOCK_FEATURES}")
 
 add_executable(KERNEL.EXE
-    src/clock.c src/crt0.S src/kmain.c src/exception.c src/x64_exception.S
+    src/clock.c src/ntp.c src/crt0.S src/kmain.c src/exception.c src/x64_exception.S
     src/basic_io.c src/syscalls.c src/fs.c src/iso9660.c src/keyboard.c
     src/disk_controller.c src/exec.c src/edos.c src/thread.c src/pthread.c
     src/cxx_runtime.cpp src/dirent_bridge.c)

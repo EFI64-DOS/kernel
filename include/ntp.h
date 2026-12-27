@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#pragma once
+#include <stdint.h>
+
+/* IPv4 addresses in host integer order (192.0.2.1 = 0xc0000201).
+ * Set gateway to zero for a directly reachable server. Serial callers only.
+ * Success returns a UTC sample in Unix nanoseconds, without setting the clock. */
+int NtpQuery(unsigned adapter, uint32_t local, uint32_t server, uint32_t gateway,
+             uint64_t *unix_ns);
+void NtpCommand(const char *args);

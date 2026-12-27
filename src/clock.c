@@ -5,6 +5,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "os_api.h"
+#include "clock.h"
 #include "font.h"
 #include "serial.h"
 #include "thread.h"
@@ -15,6 +16,8 @@
 #define DOS_EPOCH 1767225600LL  // synthetic 2026-01-01 UTC, as used by FAT
 
 static uint64_t frequency, origin, lastTicks;
+static uint64_t realtimeBaseNs = DOS_EPOCH * NS_PER_SEC;
+static int hasTimeSample;
 
 static uint64_t readTsc(void) {
     uint32_t lo, hi;
@@ -92,6 +95,18 @@ static uint64_t elapsedTicks(void) {
     return previous;
 }
 
+void ClockSetRealtime(uint64_t unix_ns) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    uint64_t uptime = (uint64_t)now.tv_sec * NS_PER_SEC + now.tv_nsec;
+    __atomic_store_n(&realtimeBaseNs, unix_ns - uptime, __ATOMIC_RELEASE);
+    __atomic_store_n(&hasTimeSample, 1, __ATOMIC_RELEASE);
+}
+
+int ClockHasTimeSample(void) {
+    return __atomic_load_n(&hasTimeSample, __ATOMIC_ACQUIRE);
+}
+
 static int validClock(clockid_t id) {
     if (id == CLOCK_MONOTONIC || id == CLOCK_REALTIME) return 1;
     errno = EINVAL;
@@ -105,7 +120,12 @@ int clock_gettime(clockid_t id, struct timespec *tp) {
     // Only scale the sub-second remainder so uptime cannot overflow the product.
     tp->tv_sec = (time_t)(ticks / frequency);
     tp->tv_nsec = (long)((ticks % frequency) * NS_PER_SEC / frequency);
-    if (id == CLOCK_REALTIME) tp->tv_sec += DOS_EPOCH;
+    if (id == CLOCK_REALTIME) {
+        uint64_t base = __atomic_load_n(&realtimeBaseNs, __ATOMIC_ACQUIRE);
+        uint64_t ns = base + (uint64_t)tp->tv_sec * NS_PER_SEC + tp->tv_nsec;
+        tp->tv_sec = (time_t)(ns / NS_PER_SEC);
+        tp->tv_nsec = (long)(ns % NS_PER_SEC);
+    }
     return 0;
 }
 
