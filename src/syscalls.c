@@ -1,0 +1,1318 @@
+#include "iso9660.h"
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/times.h>
+#include <sys/time.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <sys/signal.h>
+
+#include "bootinfo.h"
+#include "font.h"
+#include "emu2.h"
+#include "jit.h"
+#include "fs.h"
+#include "keyboard.h"
+#include "os_api.h"
+#include "thread.h"
+
+int _fltused = 1;
+
+char *__env[1] = { 0 };
+char **environ = __env;
+
+static uint8_t *gHeapStart = 0;
+static uint8_t *gHeapEnd   = 0;
+static uint8_t *gHeapCurr  = 0;
+static BOOLEAN gStdinNonBlock = FALSE;
+static char driveDirs[26][256] = {[2] = "/"};
+static int currentDrive = 2;
+#define gCwd driveDirs[currentDrive]
+
+#define PROT_NONE  0x0
+#define PROT_READ  0x1
+#define PROT_WRITE 0x2
+#define PROT_EXEC  0x4
+#define MAP_FAILED ((void *)-1)
+
+int FsPathDrive(const char *path) {
+    if (!path) return -1;
+    if (*path && path[1] == ':') {
+        char d = path[0];
+        if (d >= 'a' && d <= 'z') d -= 'a' - 'A';
+        return d >= 'C' && d <= 'Z' ? d - 'A' : -1;
+    }
+    // Absolute Unix paths are the emulator's C mount. DOS backslashes
+    // start at the root of the selected drive.
+    return *path == '/' ? 2 : currentDrive;
+}
+
+BOOLEAN FsIsCdPath(const char *path) {
+    return IsoBlocks() && FsPathDrive(path) == (int)FsFatCount() + 2;
+}
+
+// Normalize once, without permitting .. to escape a drive root.
+BOOLEAN FsResolvePath(const char *path, char out[256]) {
+    int drive = FsPathDrive(path);
+    if (drive < 2 || (unsigned)drive >= FsDriveCount()) return FALSE;
+    if (*path && path[1] == ':') path += 2;
+    out[0] = 'A' + drive;
+    out[1] = ':';
+    out[2] = '/';
+    size_t len = 3;
+    if (*path != '/' && *path != '\\' && driveDirs[drive][0]) {
+        const char *cwd = driveDirs[drive] + (drive == 2 ? 1 : 3);
+        len += strlen(cwd);
+        memcpy(out + 3, cwd, len - 3);
+    }
+    while (*path) {
+        while (*path == '/' || *path == '\\') ++path;
+        const char *part = path;
+        while (*path && *path != '/' && *path != '\\') ++path;
+        size_t n = path - part;
+        if (!n || (n == 1 && *part == '.')) continue;
+        if (n == 2 && part[0] == '.' && part[1] == '.') {
+            while (len > 3 && out[len-1] != '/') --len;
+            if (len > 3) --len;
+            continue;
+        }
+        if (len + (len > 3) + n >= 256) return FALSE;
+        if (len > 3) out[len++] = '/';
+        memcpy(out + len, part, n);
+        len += n;
+    }
+    out[len] = 0;
+    return TRUE;
+}
+volatile BOOLEAN    gInEmu2       = FALSE;
+
+typedef struct AllocHeader {
+    size_t Size;
+    size_t Magic;
+    struct AllocHeader *NextFree;
+} AllocHeader;
+
+#define ALLOC_MAGIC      0x48454150424C4B21ULL // "HEAPBLK!"
+#define FREE_BLOCK_MAGIC 0x46524545424C4B21ULL // "FREEBLK!"
+
+extern int dos_change_cwd(char *path);
+extern void dos_set_default_drive(int drive);
+
+static AllocHeader *gFreeList = NULL;
+extern void KernelMemoryAllocationFailure(size_t requested);
+
+void HeapInit(const BootInfo *Info) {
+    if (!Info || Info->Magic != BOOTINFO_MAGIC || Info->HeapBase == 0 || Info->HeapSize <= 0x2000) {
+        kprintf("[ERROR] Invalid BootInfo or HeapBase=0!\n");
+        return;
+    }
+    gHeapStart = (uint8_t *)(uintptr_t)Info->HeapBase;
+    gHeapEnd   = gHeapStart + Info->HeapSize - 0x1000;
+    gHeapCurr  = gHeapStart;
+}
+
+void *sbrk(ptrdiff_t incr) {
+    if (!gHeapCurr) {
+        errno = ENOMEM;
+        return (void *)-1;
+    }
+    uintptr_t aligned = ((uintptr_t)gHeapCurr + 15) & ~(uintptr_t)15;
+    uint8_t *prevBreak = (uint8_t *)aligned;
+    if (incr < 0 || (uintptr_t)incr > (uintptr_t)(gHeapEnd - prevBreak)) {
+        errno = ENOMEM;
+        return (void *)-1;
+    }
+    gHeapCurr = prevBreak + incr;
+    return prevBreak;
+}
+
+void *_sbrk(ptrdiff_t incr) { return sbrk(incr); }
+
+void *malloc(size_t size) {
+    if (size == 0) size = 16;
+    if (size > SIZE_MAX - 15) {
+        KernelMemoryAllocationFailure(size);
+        errno = ENOMEM;
+        return NULL;
+    }
+    size = (size + 15) & ~(size_t)15;
+
+    // 1. Search free list for first-fit reusable block
+    AllocHeader **prev = &gFreeList;
+    AllocHeader *curr = gFreeList;
+    while (curr) {
+        if (curr->Magic == FREE_BLOCK_MAGIC && curr->Size >= size) {
+            *prev = curr->NextFree;
+            curr->Magic = ALLOC_MAGIC;
+            curr->NextFree = NULL;
+            return (void *)(curr + 1);
+        }
+        prev = &curr->NextFree;
+        curr = curr->NextFree;
+    }
+
+    // 2. Otherwise allocate from sbrk bump pool
+    if (size > SIZE_MAX - sizeof(AllocHeader)) {
+        KernelMemoryAllocationFailure(size);
+        errno = ENOMEM;
+        return NULL;
+    }
+    size_t total = sizeof(AllocHeader) + size;
+    AllocHeader *hdr = (AllocHeader *)sbrk((ptrdiff_t)total);
+    if (hdr == (AllocHeader *)-1 || !hdr) {
+        KernelMemoryAllocationFailure(size);
+        errno = ENOMEM;
+        return NULL;
+    }
+    hdr->Size     = size;
+    hdr->Magic    = ALLOC_MAGIC;
+    hdr->NextFree = NULL;
+    return (void *)(hdr + 1);
+}
+
+void free(void *ptr) {
+    if (!ptr) return;
+    AllocHeader *hdr = ((AllocHeader *)ptr) - 1;
+    if (hdr->Magic != ALLOC_MAGIC) return;
+
+    // If this block is at the very top of the bump heap, shrink gHeapCurr directly!
+    uint8_t *blockEnd = (uint8_t *)(hdr + 1) + hdr->Size;
+    if (blockEnd == gHeapCurr) {
+        gHeapCurr = (uint8_t *)hdr;
+        return;
+    }
+
+    hdr->Magic    = FREE_BLOCK_MAGIC;
+    hdr->NextFree = gFreeList;
+    gFreeList     = hdr;
+}
+
+void *calloc(size_t nmemb, size_t size) {
+    if (size && nmemb > SIZE_MAX / size) {
+        KernelMemoryAllocationFailure(SIZE_MAX);
+        errno = ENOMEM;
+        return NULL;
+    }
+    size_t total = nmemb * size;
+    void *p = malloc(total);
+    if (p) memset(p, 0, total);
+    return p;
+}
+
+void *realloc(void *ptr, size_t size) {
+    if (!ptr) return malloc(size);
+    if (size == 0) { free(ptr); return NULL; }
+
+    AllocHeader *hdr = ((AllocHeader *)ptr) - 1;
+    if (hdr->Magic == ALLOC_MAGIC) {
+        if (hdr->Size >= size) {
+            return ptr;
+        }
+        // Extend in-place if block is at the top of gHeapCurr!
+        uint8_t *blockEnd = (uint8_t *)(hdr + 1) + hdr->Size;
+        size_t alignedNew = (size + 15) & ~(size_t)15;
+        if (blockEnd == gHeapCurr) {
+            size_t extra = alignedNew - hdr->Size;
+            if (sbrk((ptrdiff_t)extra) != (void *)-1) {
+                hdr->Size = alignedNew;
+                return ptr;
+            }
+        }
+    }
+
+    void *newPtr = malloc(size);
+    if (newPtr && hdr->Magic == ALLOC_MAGIC) {
+        size_t copySz = (hdr->Size < size) ? hdr->Size : size;
+        memcpy(newPtr, ptr, copySz);
+        free(ptr);
+    }
+    return newPtr;
+}
+
+// ==========================================
+// Override Newlib's SysV-ABI x86_64 assembly memcpy/memset/memmove/memcmp
+// with native Microsoft x64 ABI C implementations!
+// ==========================================
+void *memcpy(void *dst, const void *src, size_t n) {
+    void *result = dst;
+    size_t words = n / 8;
+    __asm__ volatile("cld; rep movsq" : "+D"(dst), "+S"(src), "+c"(words) :: "memory");
+    n &= 7;
+    __asm__ volatile("rep movsb" : "+D"(dst), "+S"(src), "+c"(n) :: "memory");
+    return result;
+}
+
+void *memset(void *dst, int c, size_t n) {
+    void *result = dst;
+    size_t words = n / 8;
+    uint64_t value = (uint8_t)c * 0x0101010101010101ULL;
+    __asm__ volatile("cld; rep stosq" : "+D"(dst), "+c"(words) : "a"(value) : "memory");
+    n &= 7;
+    __asm__ volatile("rep stosb" : "+D"(dst), "+c"(n) : "a"(value) : "memory");
+    return result;
+}
+
+void *memmove(void *dst, const void *src, size_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    if (d < s) {
+        while (n--) *d++ = *s++;
+    } else if (d > s) {
+        d += n;
+        s += n;
+        while (n--) *--d = *--s;
+    }
+    return dst;
+}
+
+int memcmp(const void *s1, const void *s2, size_t n) {
+    const uint8_t *p1 = (const uint8_t *)s1;
+    const uint8_t *p2 = (const uint8_t *)s2;
+    while (n--) {
+        if (*p1 != *p2) {
+            return (int)*p1 - (int)*p2;
+        }
+        p1++;
+        p2++;
+    }
+    return 0;
+}
+
+
+// ==========================================
+// 2. File Descriptor Table (fd 3 .. 31)
+// ==========================================
+#define MAX_OPEN_FILES OS_FD_LIMIT
+#define FIRST_FILE_FD  3
+#define MAX_RAM_FILES 512
+
+typedef struct {
+    BOOLEAN    InUse;
+    BOOLEAN    Writable;
+    BOOLEAN    Dirty;
+    int        RamIndex;  // >= 0 if backed by gRamFiles, -1 if backed by FAT
+    FsDirEntry Entry;
+    UINT8     *DataCache; // Cached file bytes so lseek/partial read works cleanly
+    UINT32     Size;
+    UINT32     Capacity;
+    UINT32     Offset;
+} OpenFileSlot;
+
+static time_t FatEntryWriteTime(const FsDirEntry *entry) {
+    unsigned month = (entry->WriteDate >> 5) & 0x0F;
+    unsigned day = entry->WriteDate & 0x1F;
+    if (month < 1 || month > 12 || day < 1 || day > 31) return 0;
+
+    struct tm value;
+    memset(&value, 0, sizeof(value));
+    value.tm_year = 80 + ((entry->WriteDate >> 9) & 0x7F);
+    value.tm_mon = (int)month - 1;
+    value.tm_mday = (int)day;
+    value.tm_hour = (entry->WriteTime >> 11) & 0x1F;
+    value.tm_min = (entry->WriteTime >> 5) & 0x3F;
+    value.tm_sec = (entry->WriteTime & 0x1F) * 2;
+    value.tm_isdst = -1;
+    time_t result = mktime(&value);
+    return result == (time_t)-1 ? 0 : result;
+}
+
+typedef struct {
+    BOOLEAN InUse;
+    BOOLEAN IsDirectory;
+    char    Path[256];
+    UINT8  *Data;
+    UINT32  Size;
+    UINT32  Capacity;
+} RamFileEntry;
+
+static RamFileEntry gRamFiles[MAX_RAM_FILES];
+static OpenFileSlot gOpenFiles[MAX_OPEN_FILES];
+
+static void NormalizeOverlayPath(const char *in, char *out, size_t outSize) {
+    size_t j = 0;
+    if (!in || !in[0]) {
+        out[0] = '\0';
+        return;
+    }
+    if (in[0] != '/' && in[0] != '\\' && j + 1 < outSize) {
+        out[j++] = '/';
+    }
+    for (size_t i = 0; in[i] && j + 1 < outSize; i++) {
+        char c = in[i];
+        if (c == '\\') c = '/';
+        // Case-insensitive uppercase normalization (FAT/DOS style)
+        if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+        if (c == '/' && j > 0 && out[j - 1] == '/') continue;
+        out[j++] = c;
+    }
+    while (j > 1 && out[j - 1] == '/') j--;
+    out[j] = '\0';
+}
+
+static RamFileEntry *FindRamFile(const char *path) {
+    char norm[256];
+    NormalizeOverlayPath(path, norm, sizeof(norm));
+    for (int i = 0; i < MAX_RAM_FILES; i++) {
+        if (gRamFiles[i].InUse && strcmp(gRamFiles[i].Path, norm) == 0) {
+            return &gRamFiles[i];
+        }
+    }
+    return NULL;
+}
+
+static RamFileEntry *CreateRamFile(const char *path, BOOLEAN isDir) {
+    RamFileEntry *existing = FindRamFile(path);
+    if (existing) {
+        if (!isDir && existing->Data) {
+            free(existing->Data);
+            existing->Data = NULL;
+        }
+        existing->IsDirectory = isDir;
+        existing->Size = 0;
+        existing->Capacity = 0;
+        return existing;
+    }
+    for (int i = 0; i < MAX_RAM_FILES; i++) {
+        if (!gRamFiles[i].InUse) {
+            memset(&gRamFiles[i], 0, sizeof(RamFileEntry));
+            gRamFiles[i].InUse = TRUE;
+            gRamFiles[i].IsDirectory = isDir;
+            NormalizeOverlayPath(path, gRamFiles[i].Path, sizeof(gRamFiles[i].Path));
+            return &gRamFiles[i];
+        }
+    }
+    return NULL;
+}
+
+static OpenFileSlot *GetFileSlot(int fd) {
+    if (fd < FIRST_FILE_FD || fd >= MAX_OPEN_FILES) return NULL;
+    if (!gOpenFiles[fd].InUse) return NULL;
+    return &gOpenFiles[fd];
+}
+
+static int AllocFileSlot(void) {
+    for (int i = FIRST_FILE_FD; i < MAX_OPEN_FILES; i++) {
+        if (!gOpenFiles[i].InUse) {
+            memset(&gOpenFiles[i], 0, sizeof(OpenFileSlot));
+            gOpenFiles[i].RamIndex = -1;
+            return i;
+        }
+    }
+    return -1;
+}
+
+int open(const char *name, int flags, ...) {
+    if (!name) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    BOOLEAN wantWrite = ((flags & O_WRONLY) || (flags & O_RDWR) || (flags & O_CREAT) || (flags & O_TRUNC)) ? TRUE : FALSE;
+    if (wantWrite && FsIsCdPath(name)) { errno = EROFS; return -1; }
+    if (wantWrite) {
+        FsDirEntry entry;
+        if (!FsFindPath((const CHAR8 *)name, &entry)) {
+            if (!(flags & O_CREAT) || !FsCreatePath((const CHAR8 *)name, FALSE, &entry)) {
+                errno = (flags & O_CREAT) ? ENOSPC : ENOENT;
+                return -1;
+            }
+        } else if (entry.IsDirectory) {
+            errno = EISDIR;
+            return -1;
+        } else if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) {
+            errno = EEXIST;
+            return -1;
+        } else if ((entry.Attributes & 0x01) != 0) {
+            errno = EACCES;
+            return -1;
+        }
+
+        int fd = AllocFileSlot();
+        if (fd < 0) {
+            errno = EMFILE;
+            return -1;
+        }
+        gOpenFiles[fd].InUse    = TRUE;
+        gOpenFiles[fd].Writable = TRUE;
+        gOpenFiles[fd].RamIndex = -1;
+        gOpenFiles[fd].Dirty = (flags & O_TRUNC) != 0;
+        gOpenFiles[fd].Entry = entry;
+        gOpenFiles[fd].Size = (flags & O_TRUNC) ? 0 : entry.FileSize;
+        gOpenFiles[fd].Capacity = gOpenFiles[fd].Size;
+        if (gOpenFiles[fd].Size) {
+            gOpenFiles[fd].DataCache = malloc(gOpenFiles[fd].Size);
+            if (!gOpenFiles[fd].DataCache || FsReadFile(&entry, gOpenFiles[fd].DataCache, gOpenFiles[fd].Size) != gOpenFiles[fd].Size) {
+                free(gOpenFiles[fd].DataCache);
+                memset(&gOpenFiles[fd], 0, sizeof(gOpenFiles[fd]));
+                errno = ENOMEM;
+                return -1;
+            }
+        }
+        gOpenFiles[fd].Offset = (flags & O_APPEND) ? gOpenFiles[fd].Size : 0;
+        // Keep the old FAT chain reachable until close(). Writes are cached
+        // per handle and committed as one replacement chain there; publishing
+        // a zero-length directory entry now can make vvfat commit stale
+        // write offsets against a file whose recorded size is zero.
+        return fd;
+    }
+
+    RamFileEntry *ram = FindRamFile(name);
+    if (ram) {
+        if (ram->IsDirectory) {
+            errno = EISDIR;
+            return -1;
+        }
+        int fd = AllocFileSlot();
+        if (fd < 0) {
+            errno = EMFILE;
+            return -1;
+        }
+        gOpenFiles[fd].InUse    = TRUE;
+        gOpenFiles[fd].Writable = FALSE;
+        gOpenFiles[fd].RamIndex = (int)(ram - gRamFiles);
+        gOpenFiles[fd].Size     = ram->Size;
+        gOpenFiles[fd].Offset   = 0;
+        return fd;
+    }
+
+    FsDirEntry entry;
+    if (!FsFindPath((const CHAR8 *)name, &entry)) {
+        errno = ENOENT;
+        return -1;
+    }
+
+    if (strcmp((const char *)entry.Name, "WPVIEW.EXE") == 0) {
+        FsSerialPrintf("FAT open WPVIEW.EXE: size=%u first=%u\n",
+                       entry.FileSize, entry.FirstCluster);
+    }
+
+    if (entry.IsDirectory) {
+        errno = EISDIR;
+        return -1;
+    }
+
+    int fd = AllocFileSlot();
+    if (fd < 0) {
+        errno = EMFILE;
+        return -1;
+    }
+
+    UINT8 *buf = NULL;
+    if (!entry.IsCd && entry.FileSize > 0) {
+        buf = (UINT8 *)malloc(entry.FileSize);
+        if (!buf) {
+            errno = ENOMEM;
+            return -1;
+        }
+        UINT32 readBytes = FsReadFile(&entry, buf, entry.FileSize);
+        if (readBytes != entry.FileSize) {
+            free(buf);
+            errno = EIO;
+            return -1;
+        }
+    }
+
+    gOpenFiles[fd].InUse     = TRUE;
+    gOpenFiles[fd].Writable  = FALSE;
+    gOpenFiles[fd].RamIndex  = -1;
+    gOpenFiles[fd].Entry     = entry;
+    gOpenFiles[fd].DataCache = buf;
+    gOpenFiles[fd].Size      = entry.FileSize;
+    gOpenFiles[fd].Capacity  = entry.FileSize;
+    gOpenFiles[fd].Offset    = 0;
+    return fd;
+}
+
+static int CommitOpenFile(int file) {
+    OpenFileSlot *slot = GetFileSlot(file);
+    if (!slot) {
+        errno = EBADF;
+        return -1;
+    }
+
+    if (slot->Dirty && slot->Writable && slot->RamIndex < 0 &&
+        !FsWriteFile(&slot->Entry, slot->DataCache, slot->Size)) {
+        errno = EIO;
+        return -1;
+    }
+
+    slot->Dirty = FALSE;
+    return 0;
+}
+
+int fsync(int file) {
+    if (CommitOpenFile(file)) return -1;
+    if (FsFlushWrites()) return 0;
+    errno = EIO;
+    return -1;
+}
+
+static void ReleaseFileSlot(OpenFileSlot *slot) {
+    if (slot->DataCache) {
+        free(slot->DataCache);
+        slot->DataCache = NULL;
+    }
+    slot->InUse    = FALSE;
+    slot->Writable = FALSE;
+    slot->RamIndex = -1;
+    slot->Size     = 0;
+    slot->Capacity = 0;
+    slot->Offset   = 0;
+}
+
+int close(int file) {
+    if (CommitOpenFile(file)) return -1;
+    ReleaseFileSlot(GetFileSlot(file));
+    return 0;
+}
+
+// fclose consumes the stream even when write-back fails. Release its
+// descriptor in both cases and report the error to the application's libc.
+static int NativeClose(int file) {
+    OpenFileSlot *slot = GetFileSlot(file);
+    if (!slot) { errno = EBADF; return -1; }
+    int result = slot->Writable ? fsync(file) : 0;
+    ReleaseFileSlot(slot);
+    return result;
+}
+
+_READ_WRITE_RETURN_TYPE read(int file, void *buf, size_t len) {
+    char *ptr = (char *)buf;
+    if (!ptr) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (len == 0) return 0;
+
+    if (file == 0) {
+        if (gInEmu2) {
+            size_t count = 0;
+            CHAR8 c = 0;
+            while (count < len && KbdTryGetChar(&c)) {
+                ptr[count++] = (char)c;
+            }
+            return (_READ_WRITE_RETURN_TYPE)count;
+        }
+
+        size_t count = 0;
+        while (count < len) {
+            CHAR8 c = KbdGetChar();
+            if (c == '\b') {
+                if (count > 0) {
+                    count--;
+                    PutChar('\b');
+                }
+                continue;
+            }
+            if (c == '\n' || c == '\r') {
+                PutChar('\r');
+                PutChar('\n');
+                ptr[count++] = '\n';
+                break;
+            }
+            PutChar(c);
+            ptr[count++] = (char)c;
+        }
+        return (_READ_WRITE_RETURN_TYPE)count;
+    }
+
+    OpenFileSlot *slot = GetFileSlot(file);
+    if (!slot) {
+        errno = EBADF;
+        return -1;
+    }
+
+    const UINT8 *src = (slot->RamIndex >= 0) ? gRamFiles[slot->RamIndex].Data : slot->DataCache;
+    UINT32 totalSize = (slot->RamIndex >= 0) ? gRamFiles[slot->RamIndex].Size : slot->Size;
+
+    if (slot->Offset >= totalSize) {
+        return 0;
+    }
+
+    UINT32 avail  = totalSize - slot->Offset;
+    UINT32 toCopy = (len < (size_t)avail) ? (UINT32)len : avail;
+    if (slot->Entry.IsCd && toCopy) {
+        toCopy = IsoRead(&slot->Entry, slot->Offset, ptr, toCopy);
+        if (!toCopy) { errno = EIO; return -1; }
+    } else if (toCopy > 0 && src) {
+        memcpy(ptr, src + slot->Offset, toCopy);
+    }
+    slot->Offset += toCopy;
+    return (_READ_WRITE_RETURN_TYPE)toCopy;
+}
+
+_READ_WRITE_RETURN_TYPE write(int file, const void *buf, size_t len) {
+    const char *ptr = (const char *)buf;
+    if (!ptr) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    if (file == 1 || file == 2) {
+        ConsoleWrite(ptr, len);
+        return (_READ_WRITE_RETURN_TYPE)len;
+    }
+
+    OpenFileSlot *slot = GetFileSlot(file);
+    if (!slot) {
+        errno = EBADF;
+        return -1;
+    }
+    if (!slot->Writable) {
+        errno = EROFS;
+        return -1;
+    }
+    if (len == 0) return 0;
+
+    if (slot->RamIndex < 0) {
+        if (len > UINT32_MAX) { errno = EFBIG; return -1; }
+        if (len > UINT32_MAX - slot->Offset) { errno = EFBIG; return -1; }
+        UINT32 endPos = slot->Offset + (UINT32)len;
+        if (endPos > slot->Capacity) {
+            UINT32 newCapacity = slot->Capacity ? slot->Capacity : 4096;
+            while (newCapacity < endPos && newCapacity <= UINT32_MAX / 2) newCapacity *= 2;
+            if (newCapacity < endPos) newCapacity = endPos;
+            UINT8 *newData = realloc(slot->DataCache, newCapacity);
+            if (!newData) { errno = ENOMEM; return -1; }
+            slot->DataCache = newData;
+            slot->Capacity = newCapacity;
+        }
+        if (slot->Offset > slot->Size) memset(slot->DataCache + slot->Size, 0, slot->Offset - slot->Size);
+        slot->Dirty = TRUE;
+        memcpy(slot->DataCache + slot->Offset, ptr, len);
+        if (endPos > slot->Size) slot->Size = endPos;
+        slot->Offset = endPos;
+        return (_READ_WRITE_RETURN_TYPE)len;
+    }
+
+    RamFileEntry *ram = &gRamFiles[slot->RamIndex];
+    UINT32 endPos = slot->Offset + (UINT32)len;
+    if (endPos > ram->Capacity) {
+        UINT32 newCap = (endPos < 16384) ? 16384 : (endPos * 2);
+        UINT8 *newBuf = (UINT8 *)realloc(ram->Data, newCap);
+        if (!newBuf) {
+            errno = ENOMEM;
+            return -1;
+        }
+        if (newCap > ram->Capacity) {
+            memset(newBuf + ram->Capacity, 0, newCap - ram->Capacity);
+        }
+        ram->Data     = newBuf;
+        ram->Capacity = newCap;
+    }
+
+    memcpy(ram->Data + slot->Offset, ptr, len);
+    slot->Offset = endPos;
+    if (endPos > ram->Size) {
+        ram->Size = endPos;
+    }
+    slot->Size = ram->Size;
+    return (_READ_WRITE_RETURN_TYPE)len;
+}
+
+off_t lseek(int file, off_t ptr, int dir) {
+    if (file >= 0 && file <= 2) return 0;
+
+    OpenFileSlot *slot = GetFileSlot(file);
+    if (!slot) {
+        errno = EBADF;
+        return -1;
+    }
+
+    UINT32 totalSize = (slot->RamIndex >= 0) ? gRamFiles[slot->RamIndex].Size : slot->Size;
+    INT64 newPos = 0;
+    if (dir == SEEK_SET) {
+        newPos = (INT64)ptr;
+    } else if (dir == SEEK_CUR) {
+        newPos = (INT64)slot->Offset + (INT64)ptr;
+    } else if (dir == SEEK_END) {
+        newPos = (INT64)totalSize + (INT64)ptr;
+    } else {
+        errno = EINVAL;
+        return -1;
+    }
+
+    if (newPos < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    if ((UINT64)newPos > UINT32_MAX || (off_t)newPos < 0) {
+        errno = EOVERFLOW;
+        return -1;
+    }
+    slot->Offset = (UINT32)newPos;
+    return (off_t)slot->Offset;
+}
+
+int fstat(int file, struct stat *st) {
+    if (!st) {
+        errno = EINVAL;
+        return -1;
+    }
+    memset(st, 0, sizeof(struct stat));
+
+    if (file >= 0 && file <= 2) {
+        st->st_mode = S_IFCHR;
+        return 0;
+    }
+
+    OpenFileSlot *slot = GetFileSlot(file);
+    if (!slot) {
+        errno = EBADF;
+        return -1;
+    }
+
+    UINT32 totalSize = (slot->RamIndex >= 0) ? gRamFiles[slot->RamIndex].Size : slot->Size;
+    st->st_mode    = S_IFREG | (slot->Writable ? 0666 : 0444);
+    st->st_size    = (off_t)totalSize;
+    st->st_mtime   = (slot->RamIndex >= 0) ? 0 : FatEntryWriteTime(&slot->Entry);
+    st->st_blksize = 512;
+    st->st_blocks  = (totalSize + 511) / 512;
+    return 0;
+}
+
+int stat(const char *file, struct stat *st) {
+    if (!file || !st) {
+        errno = EINVAL;
+        return -1;
+    }
+    memset(st, 0, sizeof(struct stat));
+
+    // Root directory ("/", "\\", or "") is always a valid directory
+    if (file[0] == '\0' || strcmp(file, "/") == 0 || strcmp(file, "\\") == 0) {
+        st->st_mode    = S_IFDIR | 0755;
+        st->st_size    = 0;
+        st->st_blksize = 512;
+        st->st_blocks  = 0;
+        return 0;
+    }
+
+    FsDirEntry entry;
+    if (!FsFindPath((const CHAR8 *)file, &entry)) {
+        errno = ENOENT;
+        return -1;
+    }
+
+    st->st_mode = entry.IsDirectory ? (S_IFDIR | 0755) :
+                  (S_IFREG | ((entry.Attributes & 0x01) ? 0444 : 0666));
+    st->st_size    = entry.IsDirectory ? 0 : (off_t)entry.FileSize;
+    st->st_mtime   = FatEntryWriteTime(&entry);
+    st->st_blksize = 512;
+    st->st_blocks  = (entry.FileSize + 511) / 512;
+    return 0;
+}
+
+const OsFileApi NativeFiles = {
+    .Open = open, .Read = read, .Write = write, .Seek = lseek,
+    .Close = NativeClose, .Fstat = fstat, .Stat = stat, .Sync = fsync,
+    .Mkdir = mkdir
+};
+
+int chmod(const char *path, mode_t mode) {
+    if (FsIsCdPath(path)) { errno = EROFS; return -1; }
+    if (!path) { errno = EINVAL; return -1; }
+    if (!FsSetAttributes((const CHAR8 *)path, 1,
+                           (mode & (S_IWUSR | S_IWGRP | S_IWOTH)) == 0)) {
+        FsDirEntry entry;
+        errno = FsFindPath((const CHAR8 *)path, &entry) ? EACCES : ENOENT;
+        return -1;
+    }
+    return 0;
+}
+
+
+int isatty(int file) {
+    if (file >= 0 && file <= 2) {
+        return 1;
+    }
+    if (GetFileSlot(file)) {
+        errno = ENOTTY;
+        return 0;
+    }
+    errno = EBADF;
+    return 0;
+}
+
+typedef struct {
+    uint64_t rbx, rbp, rdi, rsi, r12, r13, r14, r15, rsp, rip;
+} Emu2JmpBuf;
+
+extern int Emu2SetJmp(Emu2JmpBuf *env);
+extern __attribute__((noreturn)) void Emu2LongJmp(Emu2JmpBuf *env, int val);
+
+static Emu2JmpBuf gEmu2ExitEnv;
+static int        gEmu2ExitCode = 0;
+volatile int gEmu2ShouldExit = 0;
+
+void _exit(int status) {
+    if (gInEmu2) {
+        gInEmu2 = FALSE;
+        gEmu2ExitCode = status;
+        Emu2LongJmp(&gEmu2ExitEnv, 1);
+    }
+
+    kprintf("\n[KERNEL] Exited with code %d. System halted.\n", status);
+    while (1) {
+        __asm__ __volatile__("cli; hlt");
+    }
+}
+
+void exit(int status) {
+    if (gInEmu2) {
+        gInEmu2 = FALSE;
+        gEmu2ExitCode = status;
+        Emu2LongJmp(&gEmu2ExitEnv, 1);
+    }
+    _exit(status);
+}
+
+
+__attribute__((noinline)) int RunDosProgram(int argc, char **argv) {
+    char dosCwd[260];
+    snprintf(dosCwd, sizeof(dosCwd), "%s%s", currentDrive == 2 ? "C:" : "", gCwd);
+    for (char *s = dosCwd; *s; s++) {
+        if (*s == '/') *s = '\\';
+    }
+    setenv("EMU2_DRIVE_C", "/", 1);
+    for (unsigned d = 3; d < FsDriveCount(); ++d) {
+        char env[] = "EMU2_DRIVE_D", root[] = "D:/";
+        env[sizeof(env)-2] = root[0] = 'A' + d;
+        setenv(env, root, 1);
+    }
+    char letter[] = {(char)('A' + currentDrive), 0};
+    setenv("EMU2_DEFAULT_DRIVE", letter, 1);
+    setenv("EMU2_CWD", dosCwd, 1);
+    // Only shell launches own the display. Nested EXEC helpers share it.
+    ConsoleClear();
+    JitBegin();
+    gInEmu2 = TRUE;
+    gEmu2ExitCode = 0;
+    int rc = 0;
+    if (Emu2SetJmp(&gEmu2ExitEnv) == 0) {
+        rc = Emu2Run(argc, argv);
+        gInEmu2 = FALSE;
+    } else {
+        rc = gEmu2ExitCode;
+    }
+    Emu2Reset();
+    BOOLEAN saved = FsFinishWindows();
+    if (saved) JitFinish();
+    ConsoleClear();
+    if (!saved) {
+        printf("OSR2 disk write failed\n");
+        rc = 1;
+    }
+    Emu2ReportError();
+    KbdReset();
+    gStdinNonBlock = FALSE; // Restore normal blocking console stdin for C:\> shell!
+    return rc;
+}
+
+
+int spawnve(int mode, const char *path, char *const argv[], char *const envp[]) {
+    (void)mode;
+    (void)envp;
+    int rc = ExecPeProgram(path, argv);
+    if (rc < 0) {
+        errno = ENOENT;
+        return -1;
+    }
+    return rc;
+}
+
+int execve(const char *name, char *const *argv, char *const *env) {
+    (void)env;
+    int rc = ExecPeProgram(name, argv);
+    if (rc < 0) {
+        errno = ENOENT;
+        return -1;
+    }
+    _exit(rc);
+    return -1;
+}
+
+int _execve(const char *name, char *const *argv, char *const *env) {
+    return execve(name, argv, env);
+}
+
+
+// ==========================================
+// 3. Underscore Aliases for Newlib
+// ==========================================
+int _open(const char *name, int flags, ...) { return open(name, flags); }
+int _close(int file)                        { return close(file); }
+_READ_WRITE_RETURN_TYPE _read(int file, void *ptr, size_t len)        { return read(file, ptr, len); }
+_READ_WRITE_RETURN_TYPE _write(int file, const void *ptr, size_t len) { return write(file, ptr, len); }
+off_t _lseek(int file, off_t ptr, int dir)                            { return lseek(file, ptr, dir); }
+int _fstat(int file, struct stat *st)       { return fstat(file, st); }
+int _stat(const char *file, struct stat *st){ return stat(file, st); }
+int _isatty(int file)                       { return isatty(file); }
+
+void __assert_func(const char *file, int line, const char *func, const char *failedexpr) {
+    kprintf("\n[ASSERTION FAILED] \"%s\" in %s:%d (%s)\n",
+            failedexpr, file, line, func ? func : "unknown");
+    _exit(1);
+}
+
+void __assert(const char *file, int line, const char *failedexpr) {
+    __assert_func(file, line, NULL, failedexpr);
+}
+
+int kill(int pid, int sig)  { (void)pid; (void)sig; errno = EINVAL; return -1; }
+int getpid(void)            { return 1; }
+int _kill(int pid, int sig) { return kill(pid, sig); }
+int _getpid(void)           { return getpid(); }
+
+int link(const char *old, const char *new)  { (void)old; (void)new; errno = EMLINK; return -1; }
+int unlink(const char *name) {
+    if (FsIsCdPath(name)) { errno = EROFS; return -1; }
+    if (!name || !*name) {
+        errno = EINVAL;
+        return -1;
+    }
+    RamFileEntry *ram = FindRamFile(name);
+    FsDirEntry entry;
+    if (ram ? ram->IsDirectory :
+        (FsFindPath((const CHAR8 *)name, &entry) && entry.IsDirectory)) {
+        errno = EISDIR;
+        return -1;
+    }
+    if (ram) {
+        if (ram->Data) {
+            free(ram->Data);
+            ram->Data = NULL;
+        }
+        ram->InUse = FALSE;
+        return 0;
+    }
+    if (FsDeletePath((const CHAR8 *)name)) return 0;
+    errno = ENOENT;
+    return -1;
+}
+
+int _link(const char *old, const char *new) { return link(old, new); }
+int _unlink(const char *name)               { return unlink(name); }
+
+/* This kernel has no process address-space cloning. Keep the single-process
+ * compatibility path usable by running the caller as the child branch. */
+int fork(void)              { errno = 0; return 0; }
+int wait(int *status)       { (void)status; errno = ECHILD; return -1; }
+int _fork(void)             { return fork(); }
+int _wait(int *status)      { return wait(status); }
+
+clock_t times(struct tms *buf)              { (void)buf; return -1; }
+clock_t _times(struct tms *buf)             { return times(buf); }
+
+// ===================
+// Misc
+// ===================
+int fcntl(int fd, int cmd, ...) {
+    if (fd == 0) {
+        if (cmd == F_GETFL) return gStdinNonBlock ? O_NONBLOCK : 0;
+        if (cmd == F_SETFL) {
+            __builtin_va_list ap;
+            __builtin_va_start(ap, cmd);
+            int flags = __builtin_va_arg(ap, int);
+            __builtin_va_end(ap);
+            gStdinNonBlock = ((flags & O_NONBLOCK) != 0);
+            return 0;
+        }
+    }
+    return 0;
+}
+
+char *realpath(const char *path, char *resolved_path) {
+    if (!path) {
+        errno = EINVAL;
+        return NULL;
+    }
+    char *out = resolved_path ? resolved_path : (char *)malloc(256);
+    if (!out) {
+        errno = ENOMEM;
+        return NULL;
+    }
+
+    char full[256];
+    if (!FsResolvePath(path, full)) {
+        if (!resolved_path) free(out);
+        errno = ENOENT;
+        return NULL;
+    }
+    // dos_check_in_drive compares the base followed by a separator.
+    if (!full[3]) full[2] = 0;
+    strcpy(out, full[0] == 'C' ? full + 2 : full);
+    return out;
+}
+
+
+int ftruncate(int fd, off_t length) {
+    OpenFileSlot *slot = GetFileSlot(fd);
+    if (!slot || !slot->Writable) {
+        errno = EROFS;
+        return -1;
+    }
+    if (length < 0 || (uint64_t)length > UINT32_MAX) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (slot->RamIndex >= 0) {
+        RamFileEntry *ram = &gRamFiles[slot->RamIndex];
+        ram->Size = (UINT32)length;
+        slot->Size = (UINT32)length;
+        return 0;
+    }
+    UINT8 *data = realloc(slot->DataCache, (size_t)length);
+    if (length && !data) { errno = ENOMEM; return -1; }
+    if ((UINT32)length > slot->Size) memset(data + slot->Size, 0, (UINT32)length - slot->Size);
+    slot->DataCache = data;
+    slot->Dirty = TRUE;
+    slot->Size = (UINT32)length;
+    slot->Capacity = (UINT32)length;
+    if (slot->Offset > slot->Size) slot->Offset = slot->Size;
+    /* File contents are held in DataCache until close().  Committing here
+       would replace the FAT chain while the DOS handle is still open; DOS
+       commonly follows a zero-length truncate with more writes on that same
+       handle.  Let close() publish the final size and chain in one operation. */
+    return 0;
+}
+
+int mkdir(const char *path, mode_t mode) {
+    if (FsIsCdPath(path)) { errno = EROFS; return -1; }
+    (void)mode;
+    if (!path) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (FsCreatePath((const CHAR8 *)path, TRUE, NULL)) return 0;
+    errno = ENOSPC;
+    return -1;
+}
+
+int rmdir(const char *path) {
+    if (FsIsCdPath(path)) { errno = EROFS; return -1; }
+    if (!path) {
+        errno = EINVAL;
+        return -1;
+    }
+    RamFileEntry *ram = FindRamFile(path);
+    if (ram && ram->IsDirectory) {
+        ram->InUse = FALSE;
+        return 0;
+    }
+    if (FsDeletePath((const CHAR8 *)path)) return 0;
+    errno = ENOENT;
+    return -1;
+}
+
+int dup(int oldfd) {
+    (void)oldfd;
+    errno = EMFILE;
+    return -1;
+}
+
+int dup2(int oldfd, int newfd) {
+    (void)oldfd; (void)newfd;
+    errno = EBADF;
+    return -1;
+}
+
+int execv(const char *path, char *const argv[]) {
+    return execve(path, argv, environ);
+}
+
+int sigaction(int signum, const struct sigaction *act, struct sigaction *oldact) {
+    (void)signum; (void)act;
+    if (oldact) memset(oldact, 0, sizeof(struct sigaction));
+    return 0;
+}
+
+int setitimer(int which, const struct itimerval *new_value, struct itimerval *old_value) {
+    (void)which; (void)new_value;
+    if (old_value) memset(old_value, 0, sizeof(struct itimerval));
+    return 0;
+}
+
+int chdir(const char *path) {
+    if (!path || !*path) {
+        errno = ENOENT;
+        return -1;
+    }
+
+    char target[256];
+    FsDirEntry entry;
+    if (!FsResolvePath(path, target)) { errno = ENOENT; return -1; }
+    RamFileEntry *ram = FindRamFile(target);
+    if ((!ram || !ram->IsDirectory) &&
+        (!FsFindPath((const CHAR8 *)target, &entry) || !entry.IsDirectory)) {
+        errno = ENOENT;
+        return -1;
+    }
+    currentDrive = target[0] - 'A';
+    strcpy(gCwd, currentDrive == 2 ? target + 2 : target);
+    return 0;
+}
+
+int rename(const char *oldpath, const char *newpath) {
+    if (!oldpath || !newpath) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (FsIsCdPath(oldpath) || FsIsCdPath(newpath)) {
+        errno = EROFS;
+        return -1;
+    }
+    // Fix: strcasecmp returns 0 when identical!
+    if (strcasecmp(oldpath, newpath) == 0) {
+        return 0;
+    }
+
+    RamFileEntry *ram = FindRamFile(oldpath);
+    if (!ram) {
+        FsDirEntry src;
+        if (!FsFindPath((const CHAR8 *)oldpath, &src)) {
+            errno = ENOENT;
+            return -1;
+        }
+
+        FsDirEntry target;
+        if (FsFindPath((const CHAR8 *)newpath, &target)) {
+            if (target.Attributes & 0x01) { // Read-only attribute
+                errno = EACCES;
+                return -1;
+            }
+            // Unlink existing destination first so FAT doesn't get duplicate entries
+            // and QEMU vvfat doesn't abort on rename-over-existing
+            if (!FsDeletePath((const CHAR8 *)newpath)) { // use your FAT unlink helper
+                errno = EIO;
+                return -1;
+            }
+        }
+
+        if (FsRenamePath((const CHAR8 *)oldpath, (const CHAR8 *)newpath)) {
+            return 0;
+        }
+        errno = EIO;
+        return -1;
+    }
+
+    RamFileEntry *dst = FindRamFile(newpath);
+    if (dst && dst != ram) {
+        if (dst->Data) free(dst->Data);
+        dst->InUse = FALSE;
+    }
+    NormalizeOverlayPath(newpath, ram->Path, sizeof(ram->Path));
+    return 0;
+}
+
+char *getcwd(char *buf, size_t size) {
+    if (!buf || size == 0) { errno = EINVAL; return NULL; }
+    strncpy(buf, gCwd, size - 1);
+    buf[size - 1] = '\0';
+    return buf;
+}
+
+const char *GetCurrentWorkingDir(void) {
+    return gCwd;
+}
+
+BOOLEAN OverlayDirExists(const char *dirPath) {
+    RamFileEntry *ram = FindRamFile(dirPath);
+    return (ram && ram->IsDirectory) ? TRUE : FALSE;
+}
+
+uint32_t OverlayListDir(const char *dirPath, FsDirEntry *outEntries, uint32_t maxEntries, uint32_t existingCount) {
+    char normDir[256];
+    NormalizeOverlayPath(dirPath, normDir, sizeof(normDir));
+    size_t dirLen = strlen(normDir);
+    uint32_t count = existingCount;
+
+    for (int i = 0; i < MAX_RAM_FILES && count < maxEntries; i++) {
+        if (!gRamFiles[i].InUse) continue;
+        const char *p = gRamFiles[i].Path;
+
+        // Match direct children of normDir
+        const char *child = NULL;
+        if (dirLen == 1 && normDir[0] == '/') {
+            if (p[0] == '/' && p[1] != '\0') child = p + 1;
+        } else if (strncmp(p, normDir, dirLen) == 0 && p[dirLen] == '/') {
+            child = p + dirLen + 1;
+        }
+        if (!child || !child[0] || strchr(child, '/') != NULL) continue;
+
+        // Deduplicate against FAT32 entries already listed
+        BOOLEAN dup = FALSE;
+        for (uint32_t k = 0; k < existingCount; k++) {
+            if (strcasecmp((const char *)outEntries[k].Name, child) == 0 ||
+                strcasecmp((const char *)outEntries[k].LongName, child) == 0) {
+                dup = TRUE;
+                break;
+                }
+        }
+        if (dup) continue;
+
+        memset(&outEntries[count], 0, sizeof(FsDirEntry));
+        strncpy((char *)outEntries[count].Name, child, sizeof(outEntries[count].Name) - 1);
+        strncpy((char *)outEntries[count].LongName, child, sizeof(outEntries[count].LongName) - 1);
+        outEntries[count].IsDirectory = gRamFiles[i].IsDirectory;
+        outEntries[count].FileSize    = gRamFiles[i].Size;
+        count++;
+    }
+    return count;
+}
+
+void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset) {
+    (void)addr; (void)prot; (void)flags; (void)fd; (void)offset;
+    // Align to 4KB page boundary from your BootInfo heap
+    size_t aligned = (length + 4095) & ~(size_t)4095;
+    void *ptr = malloc(aligned + 4096);
+    if (!ptr) { errno = ENOMEM; return MAP_FAILED; }
+    uintptr_t page = ((uintptr_t)ptr + 4095) & ~(uintptr_t)4095;
+    memset((void *)page, 0, aligned);
+    return (void *)page;
+}
+
+int munmap(void *addr, size_t length) {
+    (void)addr; (void)length;
+    // If tracking raw malloc pointers in a small table, call free(raw_ptr) here
+    return 0;
+}
+
+int mprotect(void *addr, size_t len, int prot) {
+    (void)addr; (void)len; (void)prot;
+    return 0; // Safe no-op in interpreter-only mode
+}
+
+void *zcalloc(void *opaque, unsigned items, unsigned size) {
+    (void)opaque;
+    return calloc((size_t)items, (size_t)size);
+}
+
+void zcfree(void *opaque, void *ptr) {
+    (void)opaque;
+    free(ptr);
+}
+
+int access(const char *pathname, int mode) {
+    (void)mode;
+    struct stat st;
+    return stat(pathname, &st);
+}
+
+int execvp(const char *file, char *const argv[]) {
+    (void)file;
+    (void)argv;
+    errno = ENOSYS;
+    return -1;
+}
+
+int pipe(int pipefd[2]) {
+    (void)pipefd;
+    errno = ENOSYS;
+    return -1;
+}

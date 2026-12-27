@@ -1,0 +1,438 @@
+#include <stdlib.h>
+#include "iso9660.h"
+#include <stdio.h>
+#include <string.h>
+#include <strings.h>
+#include <ctype.h>
+#include <sys/_default_fcntl.h>
+#include <unistd.h>
+
+#include "bootinfo.h"
+#include "disk_controller.h"
+#include "emu2.h"
+#include "font.h"
+#include "fs.h"
+#include "keyboard.h"
+#include "os_api.h"
+#include <serial.h>
+#include "thread.h"
+
+extern void ClockInit(void);
+extern int RunDosProgram(int argc, char **argv);
+extern const char *GetCurrentWorkingDir(void);
+extern volatile BOOLEAN gInEmu2; // Expose from syscalls.c
+extern int RunJavaClass(int argc, char **argv);
+
+static void FatFlushThread(void *arg) {
+    (void)arg;
+    for (;;) {
+        (void)FsFlushWrites();
+        ThreadYield();
+    }
+}
+
+static void CmdDir(const char *arg) {
+    while (*arg == ' ' || *arg == '\t') arg++;
+
+    const char *targetPath = (*arg != '\0') ? arg : GetCurrentWorkingDir();
+    FsDirEntry entry;
+    char full[256];
+    if (!FsResolvePath(targetPath, full) || !FsFindPath((const CHAR8 *)full, &entry)) {
+        printf("File Not Found\n");
+        return;
+    }
+    if (!entry.IsDirectory) {
+        printf("%-13s %10u  %s\n", entry.Name, entry.FileSize, entry.LongName);
+        return;
+    }
+    FsDirEntry *entries = NULL;
+    UINT32 count;
+    for (UINT32 capacity = 64; ; capacity *= 2) {
+        FsDirEntry *next = realloc(entries, capacity * sizeof(*entries));
+        if (!next) { free(entries); printf("Out of memory\n"); return; }
+        entries = next;
+        count = FsListDir(&entry, entries, capacity);
+        if (count < capacity) break;
+    }
+    printf(" Directory of %s\n\n", full);
+
+    UINT32 fileCount = 0, dirCount = 0;
+    UINT64 totalBytes = 0;
+
+    for (UINT32 i = 0; i < count; i++) {
+        if (entries[i].IsDirectory) {
+            printf("%-13s    <DIR>      %s\n", entries[i].Name, entries[i].LongName);
+            dirCount++;
+        } else {
+            printf("%-13s %10u  %s\n", entries[i].Name, entries[i].FileSize, entries[i].LongName);
+            fileCount++;
+            totalBytes += entries[i].FileSize;
+        }
+    }
+
+    free(entries);
+    printf("     %4u File(s)   %12llu bytes\n", fileCount, (unsigned long long)totalBytes);
+    printf("     %4u Dir(s)\n", dirCount);
+}
+
+static int HasExtension(const char *path, const char *extension) {
+    const char *base = path;
+    for (const char *p = path; *p; p++) {
+        if (*p == '/' || *p == '\\' || *p == ':') base = p + 1;
+    }
+    const char *dot = NULL;
+    for (const char *p = base; *p; p++) {
+        if (*p == '.') dot = p;
+    }
+    if (!dot) return 0;
+    while (*dot && *extension) {
+        if (toupper((unsigned char)*dot++) != toupper((unsigned char)*extension++)) return 0;
+    }
+    return *dot == '\0' && *extension == '\0';
+}
+
+static int IsDosExecutable(const char *path) {
+    if (HasExtension(path, ".COM")) return 1;
+    if (!HasExtension(path, ".EXE")) return 0;
+
+    FILE *file = fopen(path, "rb");
+    if (!file) return 0;
+
+    unsigned char header[64];
+    size_t headerBytes = fread(header, 1, sizeof(header), file);
+    if (headerBytes < 2 || header[0] != 'M' || header[1] != 'Z') {
+        fclose(file);
+        return 0;
+    }
+
+    int isPe = 0;
+    if (headerBytes == sizeof(header)) {
+        unsigned long peOffset = (unsigned long)header[0x3C] |
+                                 ((unsigned long)header[0x3D] << 8) |
+                                 ((unsigned long)header[0x3E] << 16) |
+                                 ((unsigned long)header[0x3F] << 24);
+        if (fseek(file, 0, SEEK_END) == 0) {
+            long fileSize = ftell(file);
+            if (fileSize >= 0 && peOffset >= sizeof(header) &&
+                peOffset <= (unsigned long)fileSize &&
+                (unsigned long)fileSize - peOffset >= 4 &&
+                fseek(file, (long)peOffset, SEEK_SET) == 0) {
+                unsigned char signature[4];
+                isPe = fread(signature, 1, sizeof(signature), file) == sizeof(signature) &&
+                       signature[0] == 'P' && signature[1] == 'E' &&
+                       signature[2] == 0 && signature[3] == 0;
+            }
+        }
+    }
+
+    fclose(file);
+    return !isPe; // MZ without a PE signature is a DOS executable.
+}
+
+static int ResolveExecutableName(const char *name, char *resolved, size_t capacity) {
+    if (HasExtension(name, ".COM") || HasExtension(name, ".EXE")) return 0;
+
+    static const char *extensions[] = { ".EXE", ".COM" };
+    for (size_t i = 0; i < sizeof(extensions) / sizeof(extensions[0]); i++) {
+        int written = snprintf(resolved, capacity, "%s%s", name, extensions[i]);
+        if (written < 0 || (size_t)written >= capacity) return 0;
+        FILE *file = fopen(resolved, "rb");
+        if (file) {
+            fclose(file);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int RunDosArgv(int argc, char **argv, int programIndex) {
+    char *dosArgv[17];
+    int dosArgc = 1;
+    dosArgv[0] = "emu2";
+    for (int i = programIndex; i < argc && dosArgc < 16; i++) {
+        dosArgv[dosArgc++] = argv[i];
+    }
+
+    char fullDosProg[260];
+    char *program = dosArgv[1];
+    if (!FsResolvePath(program, fullDosProg)) return -1;
+    dosArgv[1] = fullDosProg[0] == 'C' ? fullDosProg + 2 : fullDosProg;
+    int rc;
+    do {
+        rc = RunDosProgram(dosArgc, dosArgv);
+    } while (rc == EMU2_REBOOT);
+    return rc;
+}
+
+// Snapshot the script before running it. Commands can change the current
+// drive, launch other programs or replace the file while it is executing.
+#define AUTOEXEC_LIMIT (32 * 1024)
+static char autoexec[AUTOEXEC_LIMIT + 1];
+
+static char *LoadAutoexec(void) {
+    FsDirEntry entry;
+    if (!FsFindPath((const CHAR8 *)"\\AUTOEXEC.BAT", &entry) || entry.IsDirectory ||
+        !entry.FileSize) return NULL;
+    if (entry.FileSize > AUTOEXEC_LIMIT) {
+        printf("AUTOEXEC.BAT exceeds 32 KiB, skipping.\n");
+        return NULL;
+    }
+    if (FsReadFile(&entry, autoexec, entry.FileSize) != entry.FileSize ||
+        memchr(autoexec, 0, entry.FileSize)) {
+        printf("Cannot read AUTOEXEC.BAT as text.\n");
+        return NULL;
+    }
+    autoexec[entry.FileSize] = 0;
+    char *eof = strchr(autoexec, 0x1a);
+    if (eof) *eof = 0;
+    return autoexec;
+}
+
+static BOOLEAN NextAutoexecLine(char **cursor, char line[BOOT_LINE_SIZE], BOOLEAN *echo) {
+    while (*cursor && **cursor) {
+        char *cmd = *cursor;
+        char *end = cmd + strcspn(cmd, "\r\n");
+        *cursor = *end ? end + 1 : end;
+        while (end > cmd && (end[-1] == ' ' || end[-1] == '\t')) --end;
+        *end = 0;
+        while (*cmd == ' ' || *cmd == '\t') ++cmd;
+        BOOLEAN quiet = *cmd == '@';
+        if (quiet) ++cmd;
+        while (*cmd == ' ' || *cmd == '\t') ++cmd;
+        if (!*cmd || !strncmp(cmd, "::", 2) ||
+            (!strncasecmp(cmd, "rem", 3) && (!cmd[3] || isspace((unsigned char)cmd[3]))))
+            continue;
+        if (strlen(cmd) >= BOOT_LINE_SIZE) {
+            printf("AUTOEXEC.BAT: command too long, skipping line.\n");
+            continue;
+        }
+        if (*echo && !quiet) printf("%s\n", cmd);
+        if (!strcasecmp(cmd, "echo off") || !strcasecmp(cmd, "echo on")) {
+            *echo = !strcasecmp(cmd, "echo on");
+            continue;
+        }
+        strcpy(line, cmd);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+int KernelShell(const BootInfo *info) {
+    SerialInit();
+    ClockInit();
+    setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
+
+    BOOLEAN cdBoot = info->BootDrivePartitionLba == BOOT_FROM_CDROM;
+    BOOLEAN fatMounted = FALSE;
+    if (DiskControllerInit()) {
+        printf("Storage initialized (Bus=%d)\n", DiskGetActiveBus());
+        if (FsMount()) {
+            for (unsigned i = 0; i < FsFatCount(); ++i)
+                printf("%c: FAT volume mounted\n", 'C' + i);
+            fatMounted = TRUE;
+        } else {
+            printf("WARNING: Failed to mount FAT partition.\n");
+        }
+    } else if (!cdBoot) {
+        printf("WARNING: No disk controller found.\n");
+    }
+
+    BOOLEAN cdMounted = FsFatCount() < 24 && IsoMount(cdBoot);
+    if (cdMounted)
+        printf("%c: ISO9660 CD-ROM mounted (read-only)\n", 'C' + FsFatCount());
+
+    ThreadInit();
+    KbdStartWorker();
+    if (fatMounted && ThreadCreate(FatFlushThread, NULL, 16384) < 0)
+        printf("WARNING: FAT write-back thread unavailable.\n");
+
+    printf("Welcome to EFI64-DOS!\n\n");
+
+    const BootCommands *startup = &info->Startup;
+    unsigned pending = 0;
+    BOOLEAN echo = TRUE;
+    char *script = NULL;
+    if (cdBoot) {
+        char root[] = "C:\\";
+        root[0] += FsFatCount();
+        if (cdMounted && !chdir(root)) script = LoadAutoexec();
+        else {
+            printf("Boot CD unavailable. Skipping startup commands.\n");
+            pending = startup->count;
+        }
+    } else if (fatMounted) {
+        script = LoadAutoexec();
+    }
+
+    char line[BOOT_LINE_SIZE];
+    while (1) {
+        BOOLEAN fromScript = NextAutoexecLine(&script, line, &echo);
+        if (!fromScript) {
+            char cwd[256] = "/";
+            getcwd(cwd, sizeof(cwd));
+            for (char *s = cwd; *s; s++) {
+                if (*s == '/') *s = '\\';
+            }
+            printf("%s%s> ", cwd[1] == ':' ? "" : "C:", cwd);
+            if (startup->count <= BOOT_LINES && pending < startup->count) {
+                memcpy(line, startup->line[pending++], sizeof line);
+                line[sizeof line - 1] = 0;
+                printf("%s\n", line);
+            } else {
+                ConsoleReadLine(line, sizeof(line));
+            }
+        }
+
+        if (line[0] && line[1] == ':' && !line[2]) {
+            if (chdir(line)) {
+                if (fromScript) script = NULL;
+                printf("Invalid drive\n");
+            }
+        } else if (!strcasecmp(line, "echo.")) {
+            printf("\n");
+        } else if (!strcasecmp(line, "cls")) {
+            ConsoleClear();
+        } else if (!strncasecmp(line, "echo", 4) && (!line[4] || line[4] == ' ' || line[4] == '\t')) {
+            printf("%s\n", line[4] ? line + 5 : "");
+        } else if (!strcasecmp(line, "ver")) {
+            printf("EFI64-DOS Version 0.1 (x86_64 Native)\n");
+        } else if (!strcasecmp(line, "help")) {
+            printf("Available commands: ver, help, cls, echo, dir [path], cd, C:, D:, dos, java, cpu [386|486], video [vga|voodoo3], bootc [rw]\n");
+        } else if (!strncasecmp(line, "video", 5) && (!line[5] || line[5] == ' ')) {
+            if (!strcasecmp(line, "video voodoo3")) v3_enabled = 1;
+            else if (!strcasecmp(line, "video vga")) v3_enabled = 0;
+            else if (line[5]) { printf("Usage: video [vga|voodoo3]\n"); continue; }
+            printf("DOS video: %s\n", v3_enabled ? "3dfx Voodoo3 PCI, 16 MiB (2D/VBE)" : "VGA");
+        } else if (!strcasecmp(line, "bootc") || !strcasecmp(line, "bootc rw")) {
+            char *args[] = {"emu2", line[5] ? "@boot-c-rw" : "@boot-c", NULL};
+            int rc;
+            do {
+                rc = RunDosProgram(2, args);
+            } while (rc == EMU2_REBOOT);
+            if (rc) printf("[Boot exited with code %d]\n", rc);
+        } else if (!strncasecmp(line, "cpu", 3) && (!line[3] || line[3] == ' ')) {
+            const char *model = line + 3;
+            while (*model == ' ') ++model;
+            if (!strcmp(model, "486")) Emu2SetCpu(EMU2_486SX);
+            else if (!strcmp(model, "386")) Emu2SetCpu(EMU2_386);
+            else if (*model) {
+                printf("Usage: cpu [386|486]\n");
+                continue;
+            }
+            printf("DOS CPU: %s\n", Emu2GetCpu() == EMU2_486SX ? "80486SX" : "80386");
+        } else if (!strncasecmp(line, "dir", 3) && (!line[3] || line[3] == ' ')) {
+            CmdDir(line + 3);
+        } else if (!strcasecmp(line, "test")) {
+            FILE *f = fopen("\\EFI\\BOOT\\KERNEL.EXE", "rb");
+            if (f) {
+                fseek(f, 0, SEEK_END);
+                long sz = ftell(f);
+                fseek(f, 0, SEEK_SET);
+
+                char magic[2] = {0};
+                fread(magic, 1, 2, f);
+                printf("fopen() OK: size=%ld bytes, magic=%c%c\n", sz, magic[0], magic[1]);
+                fclose(f);
+            }
+        } else if (strncasecmp(line, "dos ", 4) == 0) {
+            char *emuArgv[16];
+            int emuArgc = 0;
+            emuArgv[emuArgc++] = "emu2";
+
+            char *p = line + 4;
+            while (*p && emuArgc < 15) {
+                while (*p == ' ' || *p == '\t') p++;
+                if (*p == '\0') break;
+                emuArgv[emuArgc++] = p;
+                while (*p && *p != ' ' && *p != '\t') p++;
+                if (*p) *p++ = '\0';
+            }
+            emuArgv[emuArgc] = NULL;
+
+            if (emuArgc > 1) {
+                int rc = RunDosArgv(emuArgc, emuArgv, 1);
+                (void)FsFlushWrites();
+                printf("\n[DOS exited with code %d]\n", rc);
+            } else {
+                printf("Usage: dos <program.com> [args...]\n");
+            }
+        } else if ((strncasecmp(line, "cd ", 3) == 0) || strcasecmp(line, "cd\\") == 0 || strcasecmp(line, "cd..") == 0) {
+            const char *target = (line[2] == ' ') ? (line + 3) : (line + 2);
+            while (*target == ' ' || *target == '\t') target++;
+            if (chdir(target) != 0) {
+                if (fromScript) script = NULL;
+                else pending = startup->count;
+                printf("Invalid directory\n");
+            }
+        } else if (!strcasecmp(line, "pwd")) {
+            printf("%s", GetCurrentWorkingDir());
+            printf("\n");
+        } else if (!strcasecmp(line, "exit")) {
+            printf("Bye!");
+            break;
+        } else if (strncasecmp(line, "java", 4) == 0 && (line[4] == '\0' || line[4] == ' ' || line[4] == '\t')) {
+            // Preserve DOS backslashes and allow quoted JAR names and arguments.
+            char *jargv[sizeof(line) / 2];
+            int jargc = 0;
+            char *src = line, *dst = line;
+            int quoted = 0;
+            while (*src) {
+                while (*src == ' ' || *src == '\t') ++src;
+                if (!*src) break;
+                jargv[jargc++] = dst;
+                while (*src) {
+                    char c = *src++;
+                    if (c == '"') quoted = !quoted;
+                    else if (!quoted && (c == ' ' || c == '\t')) break;
+                    else *dst++ = c;
+                }
+                *dst++ = 0;
+            }
+            if (quoted) {
+                printf("Unclosed quote in Java command\n");
+                continue;
+            }
+            int status = RunJavaClass(jargc, jargv);
+            if (status) printf("[Java exited with code %d]\n", status);
+        } else if (line[0] != '\0') {
+            char *argv[16];
+            int argc = 0;
+            char *p = line;
+
+            while (*p && argc < 15) {
+                while (*p == ' ' || *p == '\t') p++;
+                if (*p == '\0') break;
+                argv[argc++] = p;
+                while (*p && *p != ' ' && *p != '\t') p++;
+                if (*p) *p++ = '\0';
+            }
+            argv[argc] = NULL;
+
+            if (argc > 0) {
+                char resolvedExecutable[260];
+                if (ResolveExecutableName(argv[0], resolvedExecutable,
+                                          sizeof(resolvedExecutable))) {
+                    argv[0] = resolvedExecutable;
+                }
+
+                if (IsDosExecutable(argv[0])) {
+                    int rc = RunDosArgv(argc, argv, 0);
+                    (void)FsFlushWrites();
+                    printf("[DOS exited with code %d]\n", rc);
+                    continue;
+                }
+
+                int rc = ExecPeProgram(argv[0], argv);
+                if (rc == -1) {
+                    printf("Bad command or file name\n");
+                } else {
+                    printf("[Program exited with code %d]\n", rc);
+                }
+            }
+        }
+    }
+
+    (void)FsFlushWrites();
+    return 0;
+}

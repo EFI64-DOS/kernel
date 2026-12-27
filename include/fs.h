@@ -1,0 +1,68 @@
+#ifndef FS_H
+#define FS_H
+
+#include <efi/efi.h>
+#include <stddef.h>
+
+void FsSerialPrintf(const char *format, ...);
+
+typedef enum _FatType {
+    FAT_TYPE_NONE = 0,
+    FAT_TYPE_FAT12,
+    FAT_TYPE_FAT16,
+    FAT_TYPE_FAT32
+} FatType;
+
+typedef BOOLEAN (*FsBlockReadFn)(UINT64 Lba, UINT32 SectorCount, VOID *Buffer);
+typedef BOOLEAN (*FsBlockWriteFn)(UINT64 Lba, UINT32 SectorCount, const VOID *Buffer);
+
+typedef struct _FsDirEntry {
+    CHAR8   Name[13];       // 8.3 short name (e.g., "NCINST~1.EXE")
+    CHAR8   LongName[256];  // Full VFAT Long File Name (or copy of Name if none)
+    UINT8   Attributes;     // 0x10 = Directory, 0x20 = Archive
+    UINT32  FirstCluster;   // FAT cluster or ISO extent block
+    UINT32  FileSize;       // Size in bytes, including ISO directory extent sizes
+    UINT16  WriteTime;      // FAT packed write time
+    UINT16  WriteDate;      // FAT packed write date
+    BOOLEAN IsDirectory;
+    BOOLEAN IsCd;
+    UINT8 Drive; // DOS drive index, C = 2
+    UINT64  DirEntryLba;    // Physical LBA of the 32-byte 8.3 directory entry
+    UINT32  DirEntryOffset; // Byte offset (0..480) within DirEntryLba
+} FsDirEntry;
+
+BOOLEAN FsMount(void);
+unsigned FsFatCount(void);
+unsigned FsDriveCount(void);
+int FsPathDrive(const char *path);
+BOOLEAN FsSelectFat(unsigned drive);
+typedef struct {
+    UINT32 sectors, clusters, reserved, fats, fatSize, rootEntries, dataStart;
+} FsGeometry;
+BOOLEAN FsGetGeometry(unsigned drive, FsGeometry *geometry);
+BOOLEAN FsReadVolumeSectors(UINT32 sector, UINT32 count, VOID *buffer);
+unsigned FsBiosDiskCount(void);
+BOOLEAN FsBiosGeometry(unsigned index, UINT32 *heads, UINT32 *track, UINT64 *size);
+unsigned FsOsrDrive(void);
+BOOLEAN FsPrepareWindows(unsigned drive);
+BOOLEAN FsFinishWindows(void);
+BOOLEAN FsWriteStartupSectors(UINT64 lba, UINT32 count, const VOID *data);
+BOOLEAN FsBiosRead(unsigned index, UINT64 lba, UINT32 count, VOID *data);
+BOOLEAN FsGetVolumeLabel(CHAR8 label[12]);
+BOOLEAN FsGetSpace(unsigned drive, UINT32 *sectorsPerCluster, UINT32 *total, UINT32 *available);
+BOOLEAN FsResolvePath(const char *path, char out[256]);
+BOOLEAN FsIsCdPath(const char *path);
+UINT32  FsListDir(const FsDirEntry *dir, FsDirEntry *OutEntries, UINT32 MaxEntries);
+BOOLEAN FsFindPath(const CHAR8 *Path, FsDirEntry *OutEntry);
+UINT32  FsReadFile(const FsDirEntry *Entry, VOID *Buffer, UINT32 MaxBytes);
+
+// Physical FAT write operations
+BOOLEAN FsCreatePath(const CHAR8 *Path, BOOLEAN IsDirectory, FsDirEntry *OutEntry);
+BOOLEAN FsWriteFile(FsDirEntry *Entry, const VOID *Buffer, UINT32 Size);
+BOOLEAN FsDeletePath(const CHAR8 *Path);
+BOOLEAN FsRenamePath(const CHAR8 *OldPath, const CHAR8 *NewPath);
+BOOLEAN FsSetAttributes(const CHAR8 *Path, UINT8 mask, UINT8 value);
+// Flush pending sector writes to the backing disk.
+BOOLEAN FsFlushWrites(VOID);
+
+#endif // FS_H
