@@ -1,0 +1,131 @@
+.text
+.globl UserLoadGdt
+UserLoadGdt:
+    lgdt (%rcx)
+    pushq $8
+    leaq 1f(%rip), %rax
+    pushq %rax
+    lretq
+1:  movw $0x10, %ax
+    movw %ax, %ss
+    movw %ax, %ds
+    movw %ax, %es
+    movw $0x28, %ax
+    ltr %ax
+    ret
+
+# UserEnter(argc, argv, api, userRsp, rip). The first field of activeUser
+# holds the continuation on the calling thread's supervisor stack.
+.globl UserEnter
+UserEnter:
+    movq 40(%rsp), %rax
+    pushfq
+    cli
+    pushq %rbx
+    pushq %rbp
+    pushq %rdi
+    pushq %rsi
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    subq $512, %rsp
+    fxsave64 (%rsp)
+    movq activeUser(%rip), %r10
+    movq %rsp, (%r10)
+    pushq $0x1b
+    pushq %r9
+    pushq $0x202
+    pushq $0x23
+    pushq %rax
+    movw $0x1b, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    fxrstor64 cleanFx(%rip)
+    xor %eax,%eax
+    xor %ebx,%ebx
+    xor %ebp,%ebp
+    xor %edi,%edi
+    xor %esi,%esi
+    xor %r9d,%r9d
+    xor %r10d,%r10d
+    xor %r11d,%r11d
+    xor %r12d,%r12d
+    xor %r13d,%r13d
+    xor %r14d,%r14d
+    xor %r15d,%r15d
+    iretq
+
+.globl UserLeave
+UserLeave:
+    cli
+    movw $0x10, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    movl %ecx, %eax
+    movq activeUser(%rip), %r10
+    movq (%r10), %rsp
+    fxrstor64 (%rsp)
+    addq $512, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rsi
+    popq %rdi
+    popq %rbp
+    popq %rbx
+    popfq
+    ret
+
+# SYSCALL leaves RSP unchanged. No access through the user stack, even
+# temporarily. Interrupts stay masked until all scratch state is private.
+.globl UserSyscall
+UserSyscall:
+    movq %rsp, savedUserRsp(%rip)
+    movq syscallTop(%rip), %rsp
+    pushq savedUserRsp(%rip)
+    pushq %rcx
+    subq $544, %rsp
+    fxsave64 32(%rsp)
+    fxrstor64 cleanFx(%rip)
+    movq %rcx, %r11
+    # Both return addresses must be canonical and in the user PML4 slot.
+    shrq $39, %r11
+    cmpq $128, %r11
+    jne badReturn
+    movq 552(%rsp), %r11
+    shrq $39, %r11
+    cmpq $128, %r11
+    jne badReturn
+    movq %r8, %r9
+    movq %rdx, %r8
+    movq %r10, %rdx
+    movq %rax, %rcx
+    sti
+    call syscall_dispatch
+    cli
+    fxrstor64 32(%rsp)
+    addq $544, %rsp
+    popq %rcx
+    xor %edx,%edx
+    xor %r8d,%r8d
+    xor %r9d,%r9d
+    xor %r10d,%r10d
+    movl $0x202, %r11d
+    popq %rsp
+    sysretq
+badReturn:
+    movl $141, %ecx
+    jmp UserLeave
+
+.data
+.p2align 4
+cleanFx:
+    .short 0x37f
+    .zero 22
+    .long 0x1f80
+    .zero 484
+savedUserRsp:
+    .quad 0

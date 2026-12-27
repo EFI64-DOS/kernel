@@ -5,6 +5,9 @@
 #ifndef EFI64_DOS_HEAP_H
 #define EFI64_DOS_HEAP_H
 #include "bootinfo.h"
+#include <stddef.h>
+
+void *HeapTryAlloc(size_t size);
 
 void HeapInit(const BootInfo *Info);
 

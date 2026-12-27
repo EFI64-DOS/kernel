@@ -1,4 +1,6 @@
 #include "disk_controller.h"
+#include "gpt.h"
+#include <zlib.h>
 #include "iso9660.h"
 #include "fs.h"
 #include "efs.h"
@@ -26,32 +28,6 @@ typedef struct {
     MbrPartition Partitions[4];
     UINT16 Signature;
 } MbrSector;
-
-typedef struct {
-    UINT64 Signature;
-    UINT32 Revision;
-    UINT32 HeaderSize;
-    UINT32 HeaderCrc32;
-    UINT32 Reserved;
-    UINT64 CurrentLba;
-    UINT64 BackupLba;
-    UINT64 FirstUsableLba;
-    UINT64 LastUsableLba;
-    UINT8 DiskGuid[16];
-    UINT64 PartitionEntriesLba;
-    UINT32 NumPartitionEntries;
-    UINT32 SizeOfPartitionEntry;
-    UINT32 PartitionEntriesCrc32;
-} GptHeader;
-
-typedef struct {
-    UINT8 TypeGuid[16];
-    UINT8 UniqueGuid[16];
-    UINT64 FirstLba;
-    UINT64 LastLba;
-    UINT64 Attributes;
-    UINT16 Name[36];
-} GptEntry;
 
 typedef struct {
     UINT8 JumpBoot[3];
@@ -793,7 +769,7 @@ static void ScanDisk(unsigned disk) {
         if (!ReadDisk(disk, 1, 1, sector)) return;
         GptHeader header = *(GptHeader *)sector;
         UINT32 size = header.SizeOfPartitionEntry;
-        if (header.Signature != 0x5452415020494645ULL || size < sizeof(GptEntry) ||
+        if (header.Signature != GPT_MAGIC || size < sizeof(GptEntry) ||
             size > 512 || 512 % size) return;
         for (unsigned i = 0; i < header.NumPartitionEntries && i < 4096 && volumeCount < 24; ++i) {
             unsigned off = i * size;
@@ -933,6 +909,54 @@ BOOLEAN FsReadEsp(UINT32 sector, UINT32 count, VOID *buffer) {
                     (UINT64)systemEsp + sector, count, buffer);
 }
 
+// The installer writes a contiguous ESP/EFS pair. Verify the complete
+// table before using either copy to identify the installation source.
+static int readBootGpt(unsigned disk, UINT32 capacity, int backup, GptEntry *entries) {
+    UINT8 sector[512];
+    UINT32 lba = backup ? capacity-1 : 1;
+    if (!ReadDisk(disk, lba, 1, sector)) return 0;
+    GptHeader h;
+    memcpy(&h, sector, sizeof h);
+    UINT32 expected = h.HeaderCrc32;
+    h.HeaderCrc32 = 0;
+    return h.Signature == GPT_MAGIC && h.Revision == 0x10000 && h.HeaderSize == sizeof h &&
+        h.CurrentLba == lba && h.BackupLba == (backup ? 1 : capacity-1) &&
+        h.PartitionEntriesLba == (backup ? capacity-GPT_TAIL : 2) &&
+        h.NumPartitionEntries == GPT_COUNT && h.SizeOfPartitionEntry == sizeof(GptEntry) &&
+        h.FirstUsableLba == 2+GPT_TABLE_SECTORS && h.LastUsableLba == capacity-GPT_TAIL-1 &&
+        crc32(0, (const Bytef *)&h, sizeof h) == expected &&
+        ReadDisk(disk, h.PartitionEntriesLba, GPT_TABLE_SECTORS, entries) &&
+        crc32(0, (const Bytef *)entries, GPT_TABLE_SECTORS*512) == h.PartitionEntriesCrc32;
+}
+
+static int bootPair(unsigned disk, UINT32 id, UINT32 *start, UINT32 *sectors,
+                    UINT32 *esp, UINT32 *length) {
+    static GptEntry entries[GPT_COUNT];
+    UINT32 capacity;
+    char model[41], serial[21];
+    if (!DiskIdentify(disk, &capacity, model, serial) || capacity <= 2*GPT_TAIL+1 ||
+        (!readBootGpt(disk,capacity,0,entries) && !readBootGpt(disk,capacity,1,entries)))
+        return 0;
+    for (unsigned i=0; i<GPT_COUNT; ++i) {
+        GptEntry *e = entries+i;
+        if (memcmp(e->TypeGuid,GptEfsType,16) || e->FirstLba > e->LastLba ||
+            e->LastLba >= capacity-GPT_TAIL || e->FirstLba < 2+GPT_TABLE_SECTORS ||
+            !ReadDisk(disk,e->FirstLba,1,gSectorBuf) || memcmp(gSectorBuf,"EFS1",4) ||
+            (id && memcmp(gSectorBuf+64,&id,4))) continue;
+        for (unsigned j=0; j<GPT_COUNT; ++j) {
+            GptEntry *a = entries+j;
+            if (memcmp(a->TypeGuid,GptEspType,16) || a->FirstLba < 2+GPT_TABLE_SECTORS ||
+                a->FirstLba > a->LastLba || a->LastLba != e->FirstLba-1) continue;
+            *start = e->FirstLba;
+            *sectors = e->LastLba-e->FirstLba+1;
+            *esp = a->FirstLba;
+            *length = a->LastLba-a->FirstLba+1;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // Mount the boot EFS first. Its device context points into volumes[], so
 // moving volume records after mounting would redirect subsequent writes.
 static BOOLEAN MountSystem(BOOLEAN cd, UINT32 id) {
@@ -960,8 +984,18 @@ static BOOLEAN MountSystem(BOOLEAN cd, UINT32 id) {
     } else {
         for (unsigned disk=0; disk<DiskCount(); ++disk) {
             MbrSector m;
-            if (!ReadDisk(disk,0,1,&m) || m.Signature != 0xaa55 ||
-                memcmp(m.BootCode+432,"EFI64BL1",8)) continue;
+            if (!ReadDisk(disk,0,1,&m) || m.Signature != 0xaa55) continue;
+            if (m.Partitions[0].PartitionType == 0xee) {
+                if (bootPair(disk,id,&start,&sectors,&systemEsp,&espLength)) {
+                    if (source != -2) {
+                        FsSerialPrintf("Duplicate boot EFS identifiers. Disconnect the duplicate disk.\n");
+                        return FALSE;
+                    }
+                    source = disk;
+                }
+                continue;
+            }
+            if (memcmp(m.BootCode+432,"EFI64BL1",8)) continue;
             for (unsigned j=0; j<4; ++j) {
                 MbrPartition part=m.Partitions[j];
                 if (part.PartitionType != 0xea || !part.StartLba ||

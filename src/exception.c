@@ -1,3 +1,4 @@
+#include "user.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -131,6 +132,8 @@ void X64ExceptionDispatch(uint64_t vector, const uint64_t *frame)
     uint64_t rva = rip - (uint64_t)(uintptr_t)&__ImageBase;
     uint64_t cr2 = 0;
     if (vector == 14) __asm__ __volatile__("mov %%cr2, %0" : "=r"(cr2));
+    if ((frame[2] & 3) == 3 && (vector != 14 || (frame[0] & 4)))
+        UserFault((unsigned)vector, frame[0], rip, cr2);
     show_bsod(vector == 14 ? "Kernel page fault" : "Unhandled x64 processor exception",
               (unsigned)vector, vector == 14 ? cr2 : rip, rva);
     wait_for_key();

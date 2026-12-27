@@ -10,6 +10,13 @@
 .global Emu2LongJmp
 .global SwitchContext
 
+.global ThreadStart
+ThreadStart:
+    movq %r12, %rcx
+    movq %r13, %rdx
+    call ThreadTrampoline
+    ud2
+
 SwitchContext:
     pushq %rbx
     pushq %rbp
@@ -20,9 +27,14 @@ SwitchContext:
     pushq %r14
     pushq %r15
 
+    # Preserve SIMD registers and floating-point control across yields.
+    subq $520, %rsp
+    fxsave64 (%rsp)
     movq  %rsp, (%rcx)      # Save current thread's RSP into *oldRsp
     movq  %rdx, %rsp        # Load next thread's RSP
 
+    fxrstor64 (%rsp)
+    addq $520, %rsp
     popq  %r15
     popq  %r14
     popq  %r13
@@ -82,6 +94,7 @@ KernelMain:
     movq  %r12, %rcx
     call  KbdInit
 
+    call  UserCpuInit
     call  ExceptionInstall
 
     movq  %r12, %rcx
@@ -94,21 +107,3 @@ KernelMain:
     cli
     hlt
     jmp   1b
-
-// RCX/RDX/R8 are argc, argv, OsApi or legacy service table. R9 points past the app stack.
-.global EdosInvoke
-EdosInvoke:
-    movq 40(%rsp), %rax
-    movq %rsp, %r10
-    movq %r9, %rsp
-    andq $-16, %rsp
-    subq $560, %rsp
-    movq %r10, 32(%rsp)
-    fxsave64 48(%rsp)
-    fninit
-    movl $0x1f80, 40(%rsp)
-    ldmxcsr 40(%rsp)
-    call *%rax
-    fxrstor64 48(%rsp)
-    movq 32(%rsp), %rsp
-    ret

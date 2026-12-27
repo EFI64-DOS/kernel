@@ -1,3 +1,5 @@
+#include "heap.h"
+#include "user.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -112,9 +114,9 @@ int ExecPeProgram(const char *path, char *const argv[]) {
     fseek(f, 0, SEEK_END);
     long fileSize = ftell(f);
     fseek(f, 0, SEEK_SET);
-    if (fileSize < (long)sizeof(EdosExecHeader)) { fclose(f); return -1; }
+    if (fileSize < (long)sizeof(EdosExecHeader) || fileSize > (128L<<20)) { fclose(f); return -1; }
 
-    uint8_t *raw = (uint8_t *)malloc((size_t)fileSize);
+    uint8_t *raw = (uint8_t *)HeapTryAlloc((size_t)fileSize);
     if (!raw) { fclose(f); return -1; }
     size_t bytes = fread(raw, 1, (size_t)fileSize, f);
     fclose(f);
@@ -139,68 +141,87 @@ int ExecPeProgram(const char *path, char *const argv[]) {
         return rc;
     }
 
-    PeDosHdr *dos = (PeDosHdr *)raw;
-    if (dos->e_magic != 0x5A4D) { free(raw); return -2; }
-
-    PeCoffHdr *coff = (PeCoffHdr *)(raw + dos->e_lfanew);
-    if (coff->Signature != 0x00004550 || coff->Machine != 0x8664) { free(raw); return -2; }
-
-    PeOptHdr64 *opt = (PeOptHdr64 *)((uint8_t *)(coff + 1));
-    if (opt->Magic != 0x020B) { free(raw); return -2; }
-
-    // Allocate 4KB-aligned image buffer on the kernel heap (EfiLoaderData is executable!)
-    uint8_t *allocRaw = (uint8_t *)malloc(opt->SizeOfImage + 0x1000);
-    if (!allocRaw) { free(raw); return -3; }
-    uint8_t *image = (uint8_t *)(((uintptr_t)allocRaw + 0xFFF) & ~(uintptr_t)0xFFF);
-    memset(image, 0, opt->SizeOfImage);
-
-    // Copy headers & sections
-    memcpy(image, raw, opt->SizeOfHeaders);
-    PeSecHdr *sec = (PeSecHdr *)((uint8_t *)opt + coff->SizeOfOptionalHeader);
-    for (uint16_t i = 0; i < coff->NumberOfSections; i++) {
-        if (sec[i].SizeOfRawData > 0) {
-            memcpy(image + sec[i].VirtualAddress, raw + sec[i].PointerToRawData, sec[i].SizeOfRawData);
-        }
+    int rc = -2;
+    uint8_t *image = NULL, *perm = NULL;
+    PeDosHdr *dos = (void *)raw;
+    if (bytes < sizeof(*dos) || dos->e_magic != 0x5a4d || dos->e_lfanew > bytes - sizeof(PeCoffHdr))
+        goto done;
+    PeCoffHdr *coff = (void *)(raw + dos->e_lfanew);
+    size_t offset = dos->e_lfanew + sizeof(*coff);
+    if (coff->Signature != 0x4550 || coff->Machine != 0x8664 ||
+        coff->SizeOfOptionalHeader < sizeof(PeOptHdr64) || coff->SizeOfOptionalHeader > bytes - offset)
+        goto done;
+    PeOptHdr64 *opt = (void *)(raw + offset);
+    offset += coff->SizeOfOptionalHeader;
+    size_t size = opt->SizeOfImage;
+    size_t stack = opt->SizeOfStackReserve ? opt->SizeOfStackReserve : 262144;
+    if (opt->Magic != 0x20b || !size || size > EDOS_MAX_IMAGE || stack > EDOS_MAX_STACK || stack < 65536 ||
+        opt->SizeOfHeaders > size || opt->SizeOfHeaders > bytes ||
+        offset + coff->NumberOfSections * sizeof(PeSecHdr) > opt->SizeOfHeaders ||
+        opt->AddressOfEntryPoint >= size || opt->NumberOfRvaAndSizes > 16)
+        goto done;
+    image = VmmAllocate(size);
+    perm = HeapTryAlloc(PAGE_ROUND(size) / 4096);
+    if (perm)
+        memset(perm, 0, PAGE_ROUND(size) / 4096);
+    if (!image || !perm) {
+        rc = -3;
+        goto done;
     }
-
-    // Apply .reloc base relocations
-    int64_t delta = (int64_t)(uintptr_t)image - (int64_t)opt->ImageBase;
-    if (delta != 0 && opt->NumberOfRvaAndSizes > 5) {
-        PeDataDir relocDir = opt->DataDirectory[5];
-        if (relocDir.VirtualAddress != 0 && relocDir.Size > 0) {
-            uint8_t *ptr = image + relocDir.VirtualAddress;
-            uint8_t *end = ptr + relocDir.Size;
-            while (ptr < end) {
-                PeRelocBlock *blk = (PeRelocBlock *)ptr;
-                if (blk->SizeOfBlock == 0) break;
-                size_t count = (blk->SizeOfBlock - sizeof(PeRelocBlock)) / sizeof(uint16_t);
-                uint16_t *entries = (uint16_t *)(blk + 1);
-                for (size_t j = 0; j < count; j++) {
-                    if ((entries[j] >> 12) == 10) { // IMAGE_REL_BASED_DIR64
-                        uint64_t *patch = (uint64_t *)(image + blk->VirtualAddress + (entries[j] & 0x0FFF));
-                        *patch += delta;
-                    }
-                }
-                ptr += blk->SizeOfBlock;
+    memcpy(image, raw, opt->SizeOfHeaders);
+    memset(perm, 'R', PAGE_ROUND(opt->SizeOfHeaders) / 4096);
+    PeSecHdr *sections = (void *)(raw + offset);
+    for (unsigned i = 0; i < coff->NumberOfSections; ++i) {
+        PeSecHdr *sec = sections + i;
+        size_t va = sec->VirtualAddress, len = sec->SizeOfRawData;
+        size_t span = sec->VirtualSize > len ? sec->VirtualSize : len;
+        int x = !!(sec->Characteristics & 0x20000000);
+        int w = !!(sec->Characteristics & 0x80000000);
+        if ((x && w) || (va & 4095) || va > size || span > size - va || sec->PointerToRawData > bytes ||
+            len > bytes - sec->PointerToRawData)
+            goto done;
+        for (size_t j = va; j < va + span; j += 4096) {
+            if (perm[j / 4096])
+                goto done;
+            perm[j / 4096] = x ? 'X' : w ? 'W' : 'R';
+        }
+        memcpy(image + va, raw + sec->PointerToRawData, len);
+    }
+    if (USER_IMAGE != opt->ImageBase) {
+        if (opt->NumberOfRvaAndSizes <= 5)
+            goto done;
+        PeDataDir dir = opt->DataDirectory[5];
+        size_t pos = dir.VirtualAddress;
+        if (!dir.Size || pos > size || dir.Size > size - pos)
+            goto done;
+        size_t end = pos + dir.Size;
+        while (pos < end) {
+            if (end - pos < sizeof(PeRelocBlock))
+                goto done;
+            PeRelocBlock block;
+            memcpy(&block, image + pos, sizeof(block));
+            if (block.SizeOfBlock < sizeof(block) || (block.SizeOfBlock & 1) || block.SizeOfBlock > end - pos)
+                goto done;
+            size_t next = pos + block.SizeOfBlock;
+            for (pos += sizeof(block); pos < next; pos += 2) {
+                uint16_t item;
+                memcpy(&item, image + pos, 2);
+                if (!(item >> 12))
+                    continue;
+                size_t site = (size_t)block.VirtualAddress + (item & 4095);
+                if ((item >> 12) != 10 || site + 8 > size || (site < end && site + 8 > dir.VirtualAddress))
+                    goto done;
+                uint64_t value;
+                memcpy(&value, image + site, 8);
+                value += USER_IMAGE - opt->ImageBase;
+                memcpy(image + site, &value, 8);
             }
         }
     }
-
-    int argc = 0;
-    if (argv) {
-        while (argv[argc] != NULL) {
-            argc++;
-        }
-    }
-
-    AppEntryFn entry = (AppEntryFn)(uintptr_t)(image + opt->AddressOfEntryPoint);
+    rc = UserRun(image, size, perm, opt->AddressOfEntryPoint, stack, argv, &api);
+done:
+    free(perm);
+    VmmFree(image);
     free(raw);
-    KbdStream stream = {0};
-    KbdStream *parent = KbdSwitchStream(&stream);
-    int exitCode = entry(argc, argv, &api);
-    ConsoleResetAnsi();
-    KbdSwitchStream(parent);
-
-    free(allocRaw);
-    return exitCode;
+    return rc;
 }

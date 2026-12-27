@@ -362,7 +362,7 @@ int KernelShell(const BootInfo *info) {
                 IpStop();
             NetCommand(line + (line[3] ? 4 : 3));
         } else if (!strcasecmp(line, "install")) {
-            RunInstaller();
+            RunInstaller(info->RuntimeServices != NULL);
         } else if (!strcasecmp(line, "help")) {
             printf("Available commands: ver, help, net [test|off], dhcp, dns HOST, ntp [HOST [local [gateway]]], install, cls, echo, dir [path], type, copy, mkdir, del, ren, cd, C:, D:, dos, java, cpu [386|486], video [vga|voodoo3], bootc [rw]\n");
         } else if (!strncasecmp(line, "video", 5) && (!line[5] || line[5] == ' ')) {

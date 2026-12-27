@@ -4,7 +4,7 @@ The x86-64 kernel provides the [shell](src/kmain.c), [EDOS loader](src/edos.c), 
 
 The kernel mounts FAT and [EFS](https://github.com/EFI64-DOS/efs) volumes on DOS drive letters. It probes raw disks, MBR partitions and GPT entries. EFS uses 4096-byte blocks and the existing 512-byte disk callbacks. Rebuild `bootdisk` or `bootiso` after changing `KERNEL.EXE`. See the [shell examples](https://github.com/EFI64-DOS/system#boot-volumes-and-file-commands).
 
-The boot EFS is mounted first as `C:`. The built-in [installer](https://github.com/EFI64-DOS/installer) uses the PDCursesMod port and kernel disk drivers. Select the install menu option or run `install`. See the [partitioning and installation guide](https://github.com/EFI64-DOS/system#install-efi64-dos) before changing a disk.
+The boot EFS is mounted first as `C:`. On installer-created GPT disks the kernel checks the GPT header and entry CRCs, falls back to the backup copy and matches the boot volume ID to an EFS partition with type GUID `31534645-64ed-4f53-9a18-693850ed82b6`. The preceding ESP supplies installer boot files. The built-in [installer](https://github.com/EFI64-DOS/installer) uses the PDCursesMod port and kernel disk drivers. Select the install menu option or run `install`. See the [partitioning and installation guide](https://github.com/EFI64-DOS/system#install-efi64-dos) before changing a disk.
 
 ## Ethernet and time
 
@@ -39,3 +39,41 @@ Original EFI64-DOS contributions use [GPL-2.0-only](LICENSE).
 [SIL Open Font License 1.1](licenses/OFL-Terminus.txt)
 
 The separately licensed data in `include/console_glyphs.h` is an ASCII bitmap subset derived from Terminus Font. The data credits Dimitar Toshkov Zhekov (2020). The bundled OFL notice includes earlier copyright and reserved name notices. The original font name identifies its source.
+
+## Native process isolation
+
+1. **Address spaces.** The BIOS handoff identity-maps the first 4 GiB with
+   2 MiB pages. UEFI retains firmware mappings. [vmm.c](src/vmm.c) uses the
+   identity-mapped BootInfo heap for zeroed, aligned pages. Each process
+   copies the boot PML4 with U/S cleared and shares its supervisor subtrees.
+   PML4 slot 128 must be unused. The image starts at `0x0000400000400000`,
+   4 MiB into that slot, keeping the low kernel, PCI mappings and heap intact.
+   There is no higher-half physical alias. A low supervisor access and a
+   missing high address produce different page-fault codes.
+2. **Privilege transitions.** [user_cpu.c](src/user_cpu.c) installs the GDT
+   before the IDT, loads the TSS and programs the SYSCALL MSRs. IRETQ enters
+   CS 0x23 and SS 0x1b. The MS x64 entry receives argc, argv and a private
+   OsApi table. Its PE compatibility functions point at user RX stubs.
+   [user_entry.S](src/user_entry.S) switches to the supervisor stack before
+   enabling interrupts. RAX carries the operation and result. R10, RDX and R8
+   carry up to three arguments. RCX and R11 are clobbered. The dispatcher
+   checks the complete user range, direction, bounded strings and descriptor
+   ownership. SYSRETQ uses sanitized flags and checks both return addresses.
+3. **Lifetime.** Native execution borrows the caller's cooperative thread.
+   [thread.c](src/thread.c) binds a private CR3 and RSP0 for each invocation,
+   including a nested spawn. Kernel workers use the boot root. A switch
+   reloads CR3 only if the physical root changes. A user exception returns
+   through the saved supervisor continuation with status 128 plus vector.
+   A user page fault requires CPL 3 and PFEC.U. Kernel faults retain the
+   kernel diagnostic path. Normal exit and faults restore the parent before
+   closing owned descriptors and freeing private pages and page tables.
+4. **Verification.** Run the [opt-in probes](https://github.com/EFI64-DOS/test#ring-3-checks)
+   with NX enabled. Serial logs show RIP and CR2 as 64-bit hexadecimal values.
+
+This first implementation requires one CPU, four-level paging, an
+identity-mapped boot heap and SYSCALL support. Stack guards are unmapped.
+Data and stacks use NX when available. PE images need page-aligned sections,
+no writable code and DIR64 relocations if rebased. Native apps still share
+the filesystem, console and page-aligned framebuffer. Scheduling is
+cooperative and there are no quotas or protection from CPU starvation.
+The emulator, Java runtime and installer remain kernel components.

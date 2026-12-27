@@ -13,6 +13,7 @@
 #include <sys/signal.h>
 
 #include "bootinfo.h"
+#include "heap.h"
 #include "font.h"
 #include "emu2.h"
 #include "jit.h"
@@ -124,7 +125,7 @@ void *sbrk(ptrdiff_t incr) {
     }
     uintptr_t aligned = ((uintptr_t)gHeapCurr + 15) & ~(uintptr_t)15;
     uint8_t *prevBreak = (uint8_t *)aligned;
-    if (incr < 0 || (uintptr_t)incr > (uintptr_t)(gHeapEnd - prevBreak)) {
+    if (prevBreak > gHeapEnd || incr < 0 || (uintptr_t)incr > (uintptr_t)(gHeapEnd - prevBreak)) {
         errno = ENOMEM;
         return (void *)-1;
     }
@@ -134,39 +135,41 @@ void *sbrk(ptrdiff_t incr) {
 
 void *_sbrk(ptrdiff_t incr) { return sbrk(incr); }
 
-void *malloc(size_t size) {
+void *HeapTryAlloc(size_t size) {
     if (size == 0) size = 16;
     if (size > SIZE_MAX - 15) {
-        KernelMemoryAllocationFailure(size);
         errno = ENOMEM;
         return NULL;
     }
     size = (size + 15) & ~(size_t)15;
 
-    // 1. Search free list for first-fit reusable block
-    AllocHeader **prev = &gFreeList;
-    AllocHeader *curr = gFreeList;
-    while (curr) {
-        if (curr->Magic == FREE_BLOCK_MAGIC && curr->Size >= size) {
-            *prev = curr->NextFree;
-            curr->Magic = ALLOC_MAGIC;
-            curr->NextFree = NULL;
-            return (void *)(curr + 1);
+    // Keep large reusable image and stack blocks available when allocating
+    // small objects such as page tables between process invocations.
+    AllocHeader **best = NULL;
+    for (AllocHeader **link = &gFreeList; *link; link = &(*link)->NextFree) {
+        AllocHeader *candidate = *link;
+        if (candidate->Magic == FREE_BLOCK_MAGIC && candidate->Size >= size &&
+            (!best || candidate->Size < (*best)->Size)) {
+            best = link;
+            if (candidate->Size == size) break;
         }
-        prev = &curr->NextFree;
-        curr = curr->NextFree;
+    }
+    if (best) {
+        AllocHeader *hdr = *best;
+        *best = hdr->NextFree;
+        hdr->Magic = ALLOC_MAGIC;
+        hdr->NextFree = NULL;
+        return hdr+1;
     }
 
-    // 2. Otherwise allocate from sbrk bump pool
+    // Grow the heap when no reusable block fits.
     if (size > SIZE_MAX - sizeof(AllocHeader)) {
-        KernelMemoryAllocationFailure(size);
         errno = ENOMEM;
         return NULL;
     }
     size_t total = sizeof(AllocHeader) + size;
     AllocHeader *hdr = (AllocHeader *)sbrk((ptrdiff_t)total);
     if (hdr == (AllocHeader *)-1 || !hdr) {
-        KernelMemoryAllocationFailure(size);
         errno = ENOMEM;
         return NULL;
     }
@@ -174,6 +177,12 @@ void *malloc(size_t size) {
     hdr->Magic    = ALLOC_MAGIC;
     hdr->NextFree = NULL;
     return (void *)(hdr + 1);
+}
+
+void *malloc(size_t size) {
+    void *result = HeapTryAlloc(size);
+    if (!result) KernelMemoryAllocationFailure(size);
+    return result;
 }
 
 void free(void *ptr) {
@@ -692,9 +701,10 @@ _READ_WRITE_RETURN_TYPE write(int file, const void *buf, size_t len) {
     }
 
     RamFileEntry *ram = &gRamFiles[slot->RamIndex];
+    if (len > UINT32_MAX - slot->Offset) { errno = EFBIG; return -1; }
     UINT32 endPos = slot->Offset + (UINT32)len;
     if (endPos > ram->Capacity) {
-        UINT32 newCap = (endPos < 16384) ? 16384 : (endPos * 2);
+        UINT32 newCap = endPos < 16384 ? 16384 : endPos > UINT32_MAX/2 ? endPos : endPos*2;
         UINT8 *newBuf = (UINT8 *)realloc(ram->Data, newCap);
         if (!newBuf) {
             errno = ENOMEM;
