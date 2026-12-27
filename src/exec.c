@@ -2,10 +2,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include "os_api.h"
+#include "edos.h"
 #include "font.h"
 #include <keyboard.h>
 #include <sys/errno.h>
 
+extern int ExecEdosProgram(const uint8_t *, size_t, char *const [], OsApi *);
 extern const OsFileApi NativeFiles;
 extern const OsClockApi NativeClock;
 extern OsFramebuffer ConsoleFramebuffer(void);
@@ -110,12 +112,32 @@ int ExecPeProgram(const char *path, char *const argv[]) {
     fseek(f, 0, SEEK_END);
     long fileSize = ftell(f);
     fseek(f, 0, SEEK_SET);
-    if (fileSize <= 0) { fclose(f); return -1; }
+    if (fileSize < (long)sizeof(EdosExecHeader)) { fclose(f); return -1; }
 
     uint8_t *raw = (uint8_t *)malloc((size_t)fileSize);
     if (!raw) { fclose(f); return -1; }
-    fread(raw, 1, (size_t)fileSize, f);
+    size_t bytes = fread(raw, 1, (size_t)fileSize, f);
     fclose(f);
+    if (bytes != (size_t)fileSize) { free(raw); return -2; }
+    OsApi api = {
+        .Magic   = OS_API_MAGIC,
+        .Print   = ApiPrint,
+        .GetChar = ApiGetChar,
+        .Malloc  = malloc,
+        .Free    = free,
+        .Spawn   = ExecPeProgram,
+        .Files   = &NativeFiles,
+        .Screen  = ConsoleFramebuffer(),
+        .Clock   = &NativeClock,
+        .LastError = ApiLastError,
+        .PollKey = KbdPollEvent
+    };
+
+    if (((EdosExecHeader *)raw)->magic == EDOS_MAGIC) {
+        int rc = ExecEdosProgram(raw, bytes, argv, &api);
+        free(raw);
+        return rc;
+    }
 
     PeDosHdr *dos = (PeDosHdr *)raw;
     if (dos->e_magic != 0x5A4D) { free(raw); return -2; }
@@ -140,7 +162,6 @@ int ExecPeProgram(const char *path, char *const argv[]) {
             memcpy(image + sec[i].VirtualAddress, raw + sec[i].PointerToRawData, sec[i].SizeOfRawData);
         }
     }
-    free(raw);
 
     // Apply .reloc base relocations
     int64_t delta = (int64_t)(uintptr_t)image - (int64_t)opt->ImageBase;
@@ -172,21 +193,8 @@ int ExecPeProgram(const char *path, char *const argv[]) {
         }
     }
 
-    OsApi api = {
-        .Magic   = OS_API_MAGIC,
-        .Print   = ApiPrint,
-        .GetChar = ApiGetChar,
-        .Malloc  = malloc,
-        .Free    = free,
-        .Spawn   = ExecPeProgram,
-        .Files   = &NativeFiles,
-        .Screen  = ConsoleFramebuffer(),
-        .Clock   = &NativeClock,
-        .LastError = ApiLastError,
-        .PollKey = KbdPollEvent
-    };
-
     AppEntryFn entry = (AppEntryFn)(uintptr_t)(image + opt->AddressOfEntryPoint);
+    free(raw);
     KbdStream stream = {0};
     KbdStream *parent = KbdSwitchStream(&stream);
     int exitCode = entry(argc, argv, &api);

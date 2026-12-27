@@ -94,3 +94,21 @@ KernelMain:
     cli
     hlt
     jmp   1b
+
+// RCX/RDX/R8 are argc, argv, OsApi or legacy service table. R9 points past the app stack.
+.global EdosInvoke
+EdosInvoke:
+    movq 40(%rsp), %rax
+    movq %rsp, %r10
+    movq %r9, %rsp
+    andq $-16, %rsp
+    subq $560, %rsp
+    movq %r10, 32(%rsp)
+    fxsave64 48(%rsp)
+    fninit
+    movl $0x1f80, 40(%rsp)
+    ldmxcsr 40(%rsp)
+    call *%rax
+    fxrstor64 48(%rsp)
+    movq 32(%rsp), %rsp
+    ret

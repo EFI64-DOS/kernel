@@ -1,6 +1,10 @@
 # EFI64-DOS Native kernel
 
-The x86-64 kernel provides the [shell](src/kmain.c), [PE loader](src/exec.c), storage, keyboard and console. The serial driver and boot handoff definitions live in the [shared repository](https://github.com/EFI64-DOS/shared).
+The x86-64 kernel provides the [shell](src/kmain.c), [EDOS loader](src/edos.c), [PE compatibility loader](src/exec.c), storage, keyboard and console. The serial driver and boot handoff definitions live in the [shared repository](https://github.com/EFI64-DOS/shared).
+
+The kernel mounts FAT and [EFS](https://github.com/EFI64-DOS/efs) volumes on DOS drive letters. It probes raw disks, MBR partitions and GPT entries. EFS uses 4096-byte blocks and the existing 512-byte disk callbacks. Rebuild `bootdisk` or `bootiso` after changing `KERNEL.EXE`. See the [shell examples](https://github.com/EFI64-DOS/system#boot-volumes-and-file-commands).
+
+The boot EFS is mounted first as `C:`. The built-in [installer](https://github.com/EFI64-DOS/installer) uses the PDCursesMod port and kernel disk drivers. Select the install menu option or run `install`. See the [partitioning and installation guide](https://github.com/EFI64-DOS/system#install-efi64-dos) before changing a disk.
 
 ## Workspace build
 

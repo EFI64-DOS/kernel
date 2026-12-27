@@ -128,6 +128,7 @@ static UINT32 Scan(const FsDirEntry *dir, const char *name, unsigned length,
 BOOLEAN IsoFind(const char *path, FsDirEntry *entry) {
     if (!blocks) return FALSE;
     *entry = root;
+    entry->Drive = 2 + FsFatCount();
     while (*path) {
         const char *end = strchr(path, '/');
         unsigned length = end ? (unsigned)(end - path) : strlen(path);

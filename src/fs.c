@@ -1,6 +1,7 @@
 #include "disk_controller.h"
 #include "iso9660.h"
 #include "fs.h"
+#include "efs.h"
 #include "thread.h"
 #include <string.h>
 #include <ctype.h>
@@ -138,6 +139,7 @@ typedef struct VvfatReadOnly {
 
 typedef struct {
     unsigned disk;
+    Efs *efs;
     BOOLEAN installerDisk;
     BOOLEAN vvfat;
     VvfatReadOnly *readOnlyEntries;
@@ -158,20 +160,20 @@ typedef struct {
     UINT32 RootCluster;
     UINT32 NextFreeCluster;
     UINT32 LastFreedDirectory;
-} FatVolume;
+} DiskVolume;
 
 // File operations run cooperatively. The flush thread uses the disk stored
 // on each queued write and never changes the foreground volume.
-static FatVolume volumes[24];
-static unsigned fatCount;
-static FatVolume *volume = volumes;
+static DiskVolume volumes[24];
+static unsigned volumeCount;
+static DiskVolume *volume = volumes;
 
 // A clean DOS 7 disk inside the shared FAT tree. Each fixed-length extent
 // keeps vvfat's host allocation unchanged. Re-resolve extents on every boot.
-enum { OSR_DISK = 254, PART_COUNT = 400, PART_SECTORS = 2048, BLOCK_SECTORS = 16 };
+enum { CD_DISK = 253, OSR_DISK = 254, PART_COUNT = 400, PART_SECTORS = 2048, BLOCK_SECTORS = 16 };
 static UINT64 parts[PART_COUNT];
 static UINT32 osrSectors;
-static FatVolume *osrVolume;
+static DiskVolume *osrVolume;
 static BOOLEAN osrActive;
 
 // DOS often writes the same FAT, directory and data block several times
@@ -227,6 +229,20 @@ static BOOLEAN TransferOsr(UINT64 sector, UINT32 count, UINT8 *data, BOOLEAN wri
 }
 
 static BOOLEAN ReadDisk(unsigned disk, UINT64 sector, UINT32 count, VOID *data) {
+    if (disk == CD_DISK) {
+        UINT8 block[2048];
+        if (sector + count > (UINT64)IsoBlocks()*4) return FALSE;
+        while (count) {
+            UINT32 off = sector % 4, n = 4-off;
+            if (n > count) n = count;
+            if (!DiskReadCdBlock(sector/4, block)) return FALSE;
+            memcpy(data, block + off*512, n*512);
+            data = (UINT8 *)data + n*512;
+            sector += n;
+            count -= n;
+        }
+        return TRUE;
+    }
     if (disk == OSR_DISK) return TransferOsr(sector, count, data, FALSE);
     return DiskReadSectors(disk, sector, count, data);
 }
@@ -236,13 +252,21 @@ static BOOLEAN WriteDisk(unsigned disk, UINT64 sector, UINT32 count, const VOID 
     return DiskWriteSectors(disk, sector, count, data);
 }
 
-unsigned FsFatCount(void) { return fatCount; }
-unsigned FsDriveCount(void) { return 2 + fatCount + (IsoBlocks() != 0); }
+unsigned FsFatCount(void) { return volumeCount; }
+unsigned FsDriveCount(void) { return 2 + volumeCount + (IsoBlocks() != 0); }
 
-BOOLEAN FsSelectFat(unsigned drive) {
-    if (drive < 2 || drive >= 2 + fatCount) return FALSE;
+BOOLEAN FsIsEfs(unsigned drive) {
+    return drive >= 2 && drive < 2 + volumeCount && volumes[drive-2].efs != NULL;
+}
+
+static BOOLEAN SelectVolume(unsigned drive) {
+    if (drive < 2 || drive >= 2 + volumeCount) return FALSE;
     volume = &volumes[drive - 2];
     return TRUE;
+}
+
+BOOLEAN FsSelectFat(unsigned drive) {
+    return !FsIsEfs(drive) && SelectVolume(drive);
 }
 
 BOOLEAN FsGetGeometry(unsigned drive, FsGeometry *g) {
@@ -661,13 +685,55 @@ static BOOLEAN NameEqualsIgnoreCase(const CHAR8 *a, const CHAR8 *b) {
     return (*a == '\0' && *b == '\0');
 }
 
+static int EfsDiskRead(void *ctx, uint64_t block, void *data) {
+    DiskVolume *v = ctx;
+    return block >= v->VolumeSectors / 8 ||
+           !ReadDisk(v->disk, v->PartStartLba + block * 8, 8, data);
+}
+
+static int EfsDiskWrite(void *ctx, uint64_t block, const void *data) {
+    DiskVolume *v = ctx;
+    return block >= v->VolumeSectors / 8 ||
+           !WriteDisk(v->disk, v->PartStartLba + block * 8, 8, data);
+}
+
+static uint64_t EfsTime(void *ctx) {
+    (void)ctx;
+    time_t t = time(NULL);
+    return t < 0 ? 0 : (uint64_t)t;
+}
+
 static void MountVolume(unsigned disk, UINT64 foundLba, UINT64 limit) {
-    if (fatCount >= 24 || !limit) return;
-    for (unsigned i = 0; i < fatCount; ++i)
+    if (volumeCount >= 24 || !limit) return;
+    for (unsigned i = 0; i < volumeCount; ++i)
         if (volumes[i].disk == disk && volumes[i].PartStartLba == foundLba) return;
-    volume = &volumes[fatCount];
+    volume = &volumes[volumeCount];
+    memset(volume, 0, sizeof(*volume));
     volume->disk = disk;
     if (!ReadDisk(disk, foundLba, 1, gSectorBuf)) return;
+    uint64_t magic;
+    memcpy(&magic, gSectorBuf, sizeof magic);
+    if (magic == EFS_MAGIC) {
+        uint64_t blocks;
+        memcpy(&blocks, gSectorBuf + 8, sizeof blocks);
+        if (!blocks || blocks > UINT32_MAX / 8 || blocks * 8 > limit ||
+            foundLba + blocks * 8 < foundLba) return;
+        volume->PartStartLba = foundLba;
+        volume->VolumeSectors = blocks * 8;
+        EfsDevice dev = {volume, blocks, EfsDiskRead, disk == CD_DISK ? NULL : EfsDiskWrite, EfsTime};
+        int rc = efs_mount(&volume->efs, &dev);
+        if (rc) {
+            FsSerialPrintf("EFS mount failed: %s\n", efs_error(rc));
+            return;
+        }
+        efs_dos_lookup(volume->efs);
+        volume->SectorsPerClust = 8;
+        volume->TotalClusters = blocks - efs_info(volume->efs)->data_start_blk;
+        FsSerialPrintf("EFS mount: %c: start=%llu blocks=%u\n", 'C'+volumeCount,
+                       (unsigned long long)foundLba, (unsigned)blocks);
+        ++volumeCount;
+        return;
+    }
     FatBpb *bpb = (FatBpb *)gSectorBuf;
     if (!IsValidFatBpb(bpb)) return;
     UINT32 rootDirSectors = ((bpb->RootEntryCount * 32) + 511) / 512;
@@ -706,7 +772,7 @@ static void MountVolume(unsigned disk, UINT64 foundLba, UINT64 limit) {
     FsSerialPrintf("FAT mount: type=%u start=%llu sectors/cluster=%u clusters=%u\n",
                    (unsigned)volume->FatType, (unsigned long long)volume->PartStartLba,
                    volume->SectorsPerClust, volume->TotalClusters);
-    ++fatCount;
+    ++volumeCount;
 }
 
 static BOOLEAN Extended(UINT8 type) {
@@ -716,10 +782,10 @@ static BOOLEAN Extended(UINT8 type) {
 static void ScanDisk(unsigned disk) {
     MbrSector mbr;
     if (!ReadDisk(disk, 0, 1, &mbr)) return;
-    if (IsValidFatBpb((FatBpb *)&mbr)) {
-        unsigned before = fatCount;
+    if (!memcmp(&mbr, "EFS1", 4) || IsValidFatBpb((FatBpb *)&mbr)) {
+        unsigned before = volumeCount;
         MountVolume(disk, 0, ~0ULL);
-        if (before != fatCount) return;
+        if (before != volumeCount) return;
     }
     if (mbr.Signature != 0xaa55) return;
     if (mbr.Partitions[0].PartitionType == 0xee) {
@@ -729,7 +795,7 @@ static void ScanDisk(unsigned disk) {
         UINT32 size = header.SizeOfPartitionEntry;
         if (header.Signature != 0x5452415020494645ULL || size < sizeof(GptEntry) ||
             size > 512 || 512 % size) return;
-        for (unsigned i = 0; i < header.NumPartitionEntries && i < 4096 && fatCount < 24; ++i) {
+        for (unsigned i = 0; i < header.NumPartitionEntries && i < 4096 && volumeCount < 24; ++i) {
             unsigned off = i * size;
             if (!(off % 512) && !ReadDisk(disk, header.PartitionEntriesLba + off/512, 1, sector)) break;
             GptEntry *e = (GptEntry *)(sector + off % 512);
@@ -739,13 +805,13 @@ static void ScanDisk(unsigned disk) {
         }
         return;
     }
-    for (unsigned i = 0; i < 4 && fatCount < 24; ++i) {
+    for (unsigned i = 0; i < 4 && volumeCount < 24; ++i) {
         MbrPartition p = mbr.Partitions[i];
         if (!p.PartitionType || !p.StartLba) continue;
         if (!Extended(p.PartitionType)) {
-            unsigned before = fatCount;
+            unsigned before = volumeCount;
             MountVolume(disk, p.StartLba, p.SizeInSectors);
-            if (fatCount != before) {
+            if (volumeCount != before) {
                 volumes[before].installerDisk = !memcmp(mbr.BootCode + 440, "EF95", 4);
                 // MountVolume left the partition boot sector in gSectorBuf.
                 const FatBpb *bpb = (const FatBpb *)gSectorBuf;
@@ -757,7 +823,7 @@ static void ScanDisk(unsigned disk) {
             continue;
         }
         UINT64 base = p.StartLba, next = base;
-        for (unsigned n = 0; n < 128 && fatCount < 24; ++n) {
+        for (unsigned n = 0; n < 128 && volumeCount < 24; ++n) {
             MbrSector ebr;
             if (!ReadDisk(disk, next, 1, &ebr) || ebr.Signature != 0xaa55) break;
             MbrPartition logical = ebr.Partitions[0], link = ebr.Partitions[1];
@@ -810,7 +876,7 @@ static BOOLEAN MountChangeStore(void) {
 }
 
 static void MountOsr(void) {
-    if (!fatCount || fatCount == 24 || !volume->vvfat || volume->store ||
+    if (!volumeCount || volumeCount == 24 || !volume->vvfat || volume->store ||
         volume->SectorsPerClust != BLOCK_SECTORS) return;
     osrSectors = PART_COUNT * PART_SECTORS;
     for (unsigned i = 0; i < osrSectors / PART_SECTORS; ++i) {
@@ -833,9 +899,9 @@ static void MountOsr(void) {
             if (osrSectors != PART_COUNT * PART_SECTORS && osrSectors != 360 * PART_SECTORS) return;
         }
     }
-    unsigned before = fatCount;
+    unsigned before = volumeCount;
     MountVolume(OSR_DISK, 63, osrSectors - 63);
-    if (before < fatCount) {
+    if (before < volumeCount) {
         osrVolume = volume;
         osrVolume->installerDisk = TRUE;
         FsSerialPrintf("OSR2 volume mounted on %c:\n", 'C' + before);
@@ -856,31 +922,94 @@ BOOLEAN FsFinishWindows(void) {
     return ok;
 }
 
-BOOLEAN FsMount(void) {
+static int systemDisk = -2;
+static UINT32 systemEsp, espLength;
+
+int FsSystemDisk(void) { return systemDisk; }
+
+BOOLEAN FsReadEsp(UINT32 sector, UINT32 count, VOID *buffer) {
+    if (systemDisk == -2 || !count || sector >= espLength || count > espLength-sector) return FALSE;
+    return ReadDisk(systemDisk == -1 ? CD_DISK : (unsigned)systemDisk,
+                    (UINT64)systemEsp + sector, count, buffer);
+}
+
+// Mount the boot EFS first. Its device context points into volumes[], so
+// moving volume records after mounting would redirect subsequent writes.
+static BOOLEAN MountSystem(BOOLEAN cd, UINT32 id) {
+    UINT32 start = 0, sectors = 0;
+    int source = -2;
+    if (cd) {
+        // El Torito boot record, catalog, then first EFI section entry.
+        UINT8 block[2048];
+        if (!IsoBlocks() || !DiskReadCdBlock(17, block) || block[0] ||
+            memcmp(block+7, "EL TORITO SPECIFICATION", 23)) return FALSE;
+        UINT32 catalog, lba;
+        memcpy(&catalog, block+71, 4);
+        if (catalog >= IsoBlocks() || !DiskReadCdBlock(catalog, block) ||
+            block[65] != 0xef || block[96] != 0x88) return FALSE;
+        memcpy(&lba, block+104, 4);
+        if (lba >= IsoBlocks() || lba > UINT32_MAX/4 || !DiskReadCdBlock(lba, block) ||
+            memcmp(block+446, "EFS1", 4)) return FALSE;
+        systemEsp = lba*4;
+        memcpy(&espLength, block+450, 4);
+        memcpy(&sectors, block+454, 4);
+        if (espLength > UINT32_MAX-systemEsp || sectors > UINT32_MAX/8) return FALSE;
+        start = systemEsp + espLength;
+        sectors *= 8;
+        source = -1;
+    } else {
+        for (unsigned disk=0; disk<DiskCount(); ++disk) {
+            MbrSector m;
+            if (!ReadDisk(disk,0,1,&m) || m.Signature != 0xaa55 ||
+                memcmp(m.BootCode+432,"EFI64BL1",8)) continue;
+            for (unsigned j=0; j<4; ++j) {
+                MbrPartition part=m.Partitions[j];
+                if (part.PartitionType != 0xea || !part.StartLba ||
+                    !ReadDisk(disk,part.StartLba,1,gSectorBuf) ||
+                    memcmp(gSectorBuf,"EFS1",4) || (id && memcmp(gSectorBuf+64,&id,4))) continue;
+                if (source != -2) {
+                    FsSerialPrintf("Duplicate boot EFS identifiers. Disconnect the duplicate disk.\n");
+                    return FALSE;
+                }
+                source = disk;
+                start = part.StartLba;
+                sectors = part.SizeInSectors;
+                for (unsigned k=0; k<4; ++k) {
+                    MbrPartition esp=m.Partitions[k];
+                    if (esp.PartitionType == 0xef && esp.BootIndicator == 0x80) {
+                        systemEsp = esp.StartLba;
+                        espLength = esp.SizeInSectors;
+                    }
+                }
+            }
+        }
+    }
+    if (source == -2) return FALSE;
+    MountVolume(cd ? CD_DISK : (unsigned)source, start, sectors);
+    if (!volumeCount || !volumes[0].efs) return FALSE;
+    if (id && memcmp(efs_info(volumes[0].efs)->reserved,&id,4)) return FALSE;
+    systemDisk = source;
+    return TRUE;
+}
+
+BOOLEAN FsMount(BOOLEAN cdBoot, UINT32 volumeId) {
     memset(sectorCache, 0, sizeof(sectorCache));
     gReadSectors = ReadMountedSectors;
     gWriteSectors = WriteSectorsBuffered;
-    // The dual-firmware disk is a boot medium. Use its FAT partition as
-    // the standalone C: only when no other disk supplies a DOS volume.
-    unsigned bootDisk = DiskCount();
-    for (unsigned disk = 0; disk < DiskCount() && fatCount < 24; ++disk) {
-        MbrSector mbr;
-        if (ReadDisk(disk, 0, 1, &mbr) && mbr.Signature == 0xaa55 &&
-            mbr.Partitions[0].PartitionType == 0xef &&
-            !memcmp(mbr.BootCode + 432, "EFI64BL1", 8)) {
-            bootDisk = disk;
-            continue;
-        }
-        ScanDisk(disk);
+    if (!MountSystem(cdBoot, volumeId) && (cdBoot || volumeId)) {
+        volumeCount = 0;
+        return FALSE;
     }
-    if (!fatCount && bootDisk < DiskCount()) ScanDisk(bootDisk);
+    if (systemDisk >= 0) ScanDisk(systemDisk);
+    for (unsigned disk=0; disk<DiskCount() && volumeCount<24; ++disk)
+        if ((int)disk != systemDisk) ScanDisk(disk);
     volume = volumes;
-    if (fatCount && !MountChangeStore()) {
+    if (volumeCount && !MountChangeStore()) {
         FsSerialPrintf("Invalid EFI95 store or changed base FAT. C: unavailable.\n");
-        fatCount = 0;
+        volumeCount = 0;
     }
     MountOsr();
-    return fatCount != 0;
+    return volumeCount != 0;
 }
 
 // Present the same DOS attributes to directory lookups and absolute reads.
@@ -896,35 +1025,40 @@ static BOOLEAN ReadGuestSectors(UINT64 lba, UINT32 count, VOID *buffer) {
 }
 
 BOOLEAN FsReadVolumeSectors(UINT32 sector, UINT32 count, VOID *buffer) {
-    if (!buffer || !count || sector >= volume->VolumeSectors || count > volume->VolumeSectors - sector)
+    if (volume->efs || !buffer || !count || sector >= volume->VolumeSectors || count > volume->VolumeSectors - sector)
         return FALSE;
     return ReadGuestSectors(volume->PartStartLba + sector, count, buffer);
 }
 
 // The BIOS numbers physical disks, while DOS letters enumerate partitions.
 // Expose only disks with mounted FAT volumes and only their MBR and FAT ranges.
+static BOOLEAN FirstFatOnDisk(unsigned i) {
+    if (volumes[i].efs) return FALSE;
+    for (unsigned j = 0; j < i; ++j)
+        if (!volumes[j].efs && volumes[i].disk == volumes[j].disk) return FALSE;
+    return TRUE;
+}
+
 unsigned FsBiosDiskCount(void) {
     if (osrActive) return 1;
     unsigned count = 0;
-    for (unsigned i = 0; i < fatCount; i++)
-        if (!i || volumes[i].disk != volumes[i-1].disk) count++;
+    for (unsigned i = 0; i < volumeCount; ++i)
+        if (FirstFatOnDisk(i)) ++count;
     return count;
 }
 
-static FatVolume *BiosDisk(unsigned index) {
+static DiskVolume *BiosDisk(unsigned index) {
     if (osrActive) return index ? NULL : osrVolume;
-    for (unsigned i = 0; i < fatCount; i++) {
-        if (i && volumes[i].disk == volumes[i-1].disk) continue;
-        if (!index--) return &volumes[i];
-    }
+    for (unsigned i = 0; i < volumeCount; ++i)
+        if (FirstFatOnDisk(i) && !index--) return &volumes[i];
     return NULL;
 }
 
 BOOLEAN FsBiosGeometry(unsigned index, UINT32 *heads, UINT32 *track, UINT64 *size) {
-    FatVolume *first = BiosDisk(index);
+    DiskVolume *first = BiosDisk(index);
     UINT8 boot[512];
     if (!first) return FALSE;
-    FatVolume *saved = volume;
+    DiskVolume *saved = volume;
     volume = first;
     BOOLEAN ok = FsReadVolumeSectors(0, 1, boot);
     volume = saved;
@@ -932,8 +1066,8 @@ BOOLEAN FsBiosGeometry(unsigned index, UINT32 *heads, UINT32 *track, UINT64 *siz
     *track = boot[24] | (boot[25] << 8);
     *heads = boot[26] | (boot[27] << 8);
     *size = 0;
-    for (unsigned i = 0; i < fatCount; i++) {
-        FatVolume *v = volumes + i;
+    for (unsigned i = 0; i < volumeCount; i++) {
+        DiskVolume *v = volumes + i;
         UINT64 end = v->PartStartLba + v->VolumeSectors;
         if (v->disk == first->disk && end > *size) *size = end;
     }
@@ -968,8 +1102,9 @@ BOOLEAN FsPrepareWindows(unsigned drive) {
 
 // Only the dedicated OSR2 disk can replace its bootstrap.
 BOOLEAN FsWriteStartupSectors(UINT64 lba, UINT32 count, const VOID *data) {
-    if (!fatCount || !data || !count) return FALSE;
-    FatVolume *system = BiosDisk(0);
+    if (!volumeCount || !data || !count) return FALSE;
+    DiskVolume *system = BiosDisk(0);
+    if (!system || system->efs) return FALSE;
     if (!lba) {
         UINT8 old[512];
         if (count != 1 || !system->PartStartLba ||
@@ -979,7 +1114,7 @@ BOOLEAN FsWriteStartupSectors(UINT64 lba, UINT32 count, const VOID *data) {
             memcmp(old + 440, (const UINT8 *)data + 440, sizeof old - 440)) return FALSE;
         return WriteDisk(system->disk, 0, 1, data);
     }
-    FatVolume *saved = volume;
+    DiskVolume *saved = volume;
     volume = system;
     BOOLEAN ok = WithinVolume(lba, count);
     if (ok && volume->installerDisk && count <= 127) {
@@ -996,14 +1131,14 @@ BOOLEAN FsWriteStartupSectors(UINT64 lba, UINT32 count, const VOID *data) {
 }
 
 BOOLEAN FsBiosRead(unsigned index, UINT64 lba, UINT32 count, VOID *data) {
-    FatVolume *first = BiosDisk(index);
+    DiskVolume *first = BiosDisk(index);
     if (!first || !count || !data) return FALSE;
     if (!lba && first->PartStartLba && count == 1)
         return ReadDisk(first->disk, 0, 1, data);
-    FatVolume *saved = volume;
+    DiskVolume *saved = volume;
     BOOLEAN ok = FALSE;
-    for (unsigned i = 0; i < fatCount; i++) {
-        if (volumes[i].disk != first->disk) continue;
+    for (unsigned i = 0; i < volumeCount; i++) {
+        if (volumes[i].efs || volumes[i].disk != first->disk) continue;
         volume = volumes + i;
         if (WithinVolume(lba, count)) {
             ok = ReadGuestSectors(lba, count, data);
@@ -1015,6 +1150,7 @@ BOOLEAN FsBiosRead(unsigned index, UINT64 lba, UINT32 count, VOID *data) {
 }
 
 BOOLEAN FsGetVolumeLabel(CHAR8 label[12]) {
+    if (volume->efs) { memcpy(label, "EFS        ", 12); return TRUE; }
     UINT32 cluster = volume->RootCluster;
     for (UINT32 n = 0; n < volume->TotalClusters; ++n) {
         UINT32 first = cluster ? ClusterToLba(cluster) : volume->RootDirStartLba;
@@ -1043,15 +1179,17 @@ BOOLEAN FsGetVolumeLabel(CHAR8 label[12]) {
 // Count free clusters in sector-aligned chunks. 3072 bytes hold an
 // integral number of entries for all three FAT formats.
 BOOLEAN FsGetSpace(unsigned drive, UINT32 *sectors, UINT32 *total, UINT32 *available) {
-    if (IsoBlocks() && drive == 2 + fatCount) {
+    if (IsoBlocks() && drive == 2 + volumeCount) {
         *sectors = 4;
         *total = IsoBlocks();
         if (available) *available = 0;
     } else {
-        if (!FsSelectFat(drive)) return FALSE;
+        if (!SelectVolume(drive)) return FALSE;
         *sectors = volume->SectorsPerClust;
         *total = volume->TotalClusters;
-        if (available) {
+        if (volume->efs) {
+            if (available) *available = efs_info(volume->efs)->free_blocks;
+        } else if (available) {
             *available = 0;
             UINT8 data[3072];
             UINT32 bits = volume->FatType == FAT_TYPE_FAT12 ? 12 :
@@ -1177,10 +1315,39 @@ static UINT32 ParseDirSector(
     return count;
 }
 
+static BOOLEAN EfsEntry(const char *path, FsDirEntry *out) {
+    EfsInode inode;
+    if (efs_stat(volume->efs, path, &inode) || inode.size_bytes > UINT32_MAX) return FALSE;
+    memset(out, 0, sizeof(*out));
+    out->Drive = 2 + (volume - volumes);
+    out->IsDirectory = inode.mode == EFS_DIR;
+    out->Attributes = out->IsDirectory ? 0x10 : 0x20;
+    if (volume->disk == CD_DISK) out->Attributes |= 1;
+    out->FileSize = out->IsDirectory ? 0 : (UINT32)inode.size_bytes;
+    strcpy(out->EfsPath, path);
+    const char *leaf = strrchr(path, '/');
+    leaf = leaf && leaf[1] ? leaf + 1 : path;
+    strcpy((char *)out->LongName, leaf);
+    if (strlen(leaf) < sizeof(out->Name)) strcpy((char *)out->Name, leaf);
+    return TRUE;
+}
+
 UINT32 FsListDir(const FsDirEntry *dir, FsDirEntry *OutEntries, UINT32 MaxEntries) {
     if (!dir || !dir->IsDirectory || !OutEntries) return 0;
     if (dir->IsCd) return IsoList(dir, OutEntries, MaxEntries);
-    if (!FsSelectFat(dir->Drive)) return 0;
+    if (!SelectVolume(dir->Drive)) return 0;
+    if (volume->efs) {
+        uint64_t cursor = 0;
+        EfsDirEntry item;
+        UINT32 n = 0;
+        while (n < MaxEntries && efs_readdir(volume->efs, dir->EfsPath, &cursor, &item) > 0) {
+            char path[256];
+            int len = snprintf(path, sizeof(path), "%s%s%s", dir->EfsPath,
+                               dir->EfsPath[1] ? "/" : "", item.name);
+            if (len > 0 && len < (int)sizeof(path) && EfsEntry(path, &OutEntries[n])) ++n;
+        }
+        return n;
+    }
     UINT32 DirCluster = dir->FirstCluster;
     if (volume->FatType == FAT_TYPE_NONE || !OutEntries || MaxEntries == 0) return 0;
     UINT32 count = 0;
@@ -1255,7 +1422,8 @@ BOOLEAN FsFindPath(const CHAR8 *Path, FsDirEntry *OutEntry) {
     char resolved[256];
     if (!OutEntry || !FsResolvePath((const char *)Path, resolved)) return FALSE;
     unsigned drive = resolved[0] - 'A';
-    if (!FsSelectFat(drive)) return IsoFind(resolved + 3, OutEntry);
+    if (!SelectVolume(drive)) return IsoFind(resolved + 3, OutEntry);
+    if (volume->efs) return EfsEntry(resolved + 2, OutEntry);
     if (volume->FatType == FAT_TYPE_NONE) return FALSE;
     const CHAR8 *normalized = (const CHAR8 *)resolved + 2;
     if (!resolved[3]) {
@@ -1314,7 +1482,11 @@ BOOLEAN FsFindPath(const CHAR8 *Path, FsDirEntry *OutEntry) {
 
 UINT32 FsReadFile(const FsDirEntry *Entry, VOID *Buffer, UINT32 MaxBytes) {
     if (Entry && Entry->IsCd && Buffer) return IsoRead(Entry, 0, Buffer, MaxBytes);
-    if (!Entry || !FsSelectFat(Entry->Drive)) return 0;
+    if (!Entry || !SelectVolume(Entry->Drive)) return 0;
+    if (volume->efs) {
+        size_t got;
+        return efs_read(volume->efs, Entry->EfsPath, 0, Buffer, MaxBytes, &got) ? 0 : (UINT32)got;
+    }
     if (volume->FatType == FAT_TYPE_NONE || Entry->IsDirectory || !Buffer || MaxBytes == 0) return 0;
     UINT32 toRead = (Entry->FileSize < MaxBytes) ? Entry->FileSize : MaxBytes;
     UINT32 bytesRead = 0;
@@ -1548,6 +1720,12 @@ BOOLEAN FsCreatePath(const CHAR8 *Path, BOOLEAN IsDirectory, FsDirEntry *OutEntr
         return TRUE;
     }
 
+    char resolved[256];
+    if (!FsResolvePath((const char *)Path, resolved) || !SelectVolume(resolved[0]-'A')) return FALSE;
+    if (volume->efs) {
+        if (efs_create(volume->efs, resolved+2, IsDirectory ? EFS_DIR : EFS_FILE)) return FALSE;
+        return !OutEntry || EfsEntry(resolved+2, OutEntry);
+    }
     UINT32 parentCluster = 0;
     static CHAR8 leaf[256];
     if (!ResolveParentAndName(Path, &parentCluster, leaf)) return FALSE;
@@ -1626,9 +1804,15 @@ static BOOLEAN WriteFileSectors(UINT64 lba, UINT32 count, const VOID *data) {
 }
 
 BOOLEAN FsWriteFile(FsDirEntry *Entry, const VOID *Buffer, UINT32 Size) {
-    if (!Entry || Entry->IsCd || !FsSelectFat(Entry->Drive)) return FALSE;
+    if (!Entry || Entry->IsCd || !SelectVolume(Entry->Drive)) return FALSE;
     if (!gWriteSectors || !gReadSectors || Entry->IsDirectory) return FALSE;
     if (Size && !Buffer) return FALSE;
+    if (volume->efs) {
+        if (efs_write(volume->efs, Entry->EfsPath, 0, Buffer, Size) ||
+            efs_truncate(volume->efs, Entry->EfsPath, Size)) return FALSE;
+        Entry->FileSize = Size;
+        return TRUE;
+    }
     UINT32 oldFirstCluster = Entry->FirstCluster;
     UINT32 clusterBytes = volume->SectorsPerClust * 512;
     if (Size == 0) {
@@ -1752,7 +1936,10 @@ fail:
 BOOLEAN FsDeletePath(const CHAR8 *Path) {
     if (FsIsCdPath((const char *)Path)) return FALSE;
     FsDirEntry entry;
-    if (!FsFindPath(Path, &entry) || entry.DirEntryLba == 0) return FALSE;
+    if (!FsFindPath(Path, &entry)) return FALSE;
+    if (entry.IsCd) return FALSE;
+    if (volume->efs) return efs_remove(volume->efs, entry.EfsPath) == EFS_OK;
+    if (!entry.DirEntryLba) return FALSE;
     if (!gReadSectors(entry.DirEntryLba, 1, gSectorBuf)) return FALSE;
     gSectorBuf[entry.DirEntryOffset] = 0xE5;
     UINT8 attr = volume->vvfat && !volume->store ? entry.Attributes & ~1 : entry.Attributes;
@@ -1780,6 +1967,12 @@ BOOLEAN FsSetAttributes(const CHAR8 *Path, UINT8 mask, UINT8 value) {
 BOOLEAN FsRenamePath(const CHAR8 *OldPath, const CHAR8 *NewPath) {
     if (FsPathDrive((const char *)OldPath) != FsPathDrive((const char *)NewPath)) return FALSE;
     if (FsIsCdPath((const char *)OldPath) || FsIsCdPath((const char *)NewPath)) return FALSE;
+    char src[256], dst[256];
+    if (FsIsEfs(FsPathDrive((const char *)OldPath))) {
+        if (!FsResolvePath((const char *)OldPath, src) ||
+            !FsResolvePath((const char *)NewPath, dst) || !SelectVolume(src[0]-'A')) return FALSE;
+        return !efs_rename(volume->efs, src+2, dst+2);
+    }
     FsDirEntry oldEntry;
     if (!FsFindPath(OldPath, &oldEntry) || oldEntry.DirEntryLba == 0) return FALSE;
     FsDirEntry existing;

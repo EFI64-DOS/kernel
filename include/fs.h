@@ -26,13 +26,17 @@ typedef struct _FsDirEntry {
     UINT16  WriteDate;      // FAT packed write date
     BOOLEAN IsDirectory;
     BOOLEAN IsCd;
+    char EfsPath[256]; // Volume-relative path for EFS file and directory operations
     UINT8 Drive; // DOS drive index, C = 2
     UINT64  DirEntryLba;    // Physical LBA of the 32-byte 8.3 directory entry
     UINT32  DirEntryOffset; // Byte offset (0..480) within DirEntryLba
 } FsDirEntry;
 
-BOOLEAN FsMount(void);
-unsigned FsFatCount(void);
+BOOLEAN FsMount(BOOLEAN cdBoot, UINT32 volumeId);
+int FsSystemDisk(void); // -1 for CD, -2 when the source could not be identified
+BOOLEAN FsReadEsp(UINT32 sector, UINT32 count, VOID *buffer);
+unsigned FsFatCount(void); // Fixed disk volume count, including EFS (DOS CD offset)
+BOOLEAN FsIsEfs(unsigned drive);
 unsigned FsDriveCount(void);
 int FsPathDrive(const char *path);
 BOOLEAN FsSelectFat(unsigned drive);

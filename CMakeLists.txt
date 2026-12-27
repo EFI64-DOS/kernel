@@ -16,10 +16,12 @@ set_source_files_properties(src/clock.c PROPERTIES COMPILE_DEFINITIONS "${NEWLIB
 add_executable(KERNEL.EXE
     src/clock.c src/crt0.S src/kmain.c src/exception.c src/x64_exception.S
     src/basic_io.c src/syscalls.c src/fs.c src/iso9660.c src/keyboard.c
-    src/disk_controller.c src/exec.c src/thread.c src/pthread.c
+    src/disk_controller.c src/exec.c src/edos.c src/thread.c src/pthread.c
     src/cxx_runtime.cpp src/dirent_bridge.c)
 target_link_libraries(KERNEL.EXE PRIVATE
         kernel_platform serial efi64dos_printf emu2 zlib avian
+        # Use the curses archive without the userland startup/link flags.
+        "$<TARGET_FILE:pdcurses>"
         "${NEWLIB_DIR}/lib/libc.a"
         "${NEWLIB_DIR}/lib/libm.a")
 
@@ -30,9 +32,7 @@ target_link_options(KERNEL.EXE PRIVATE
         -fixed:no
 )
 
-add_custom_command(TARGET KERNEL.EXE POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${EFI64DOS_WORKSPACE}/qemu/esp/EFI/BOOT"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        $<TARGET_FILE:KERNEL.EXE>
-        ${EFI64DOS_WORKSPACE}/qemu/esp/EFI/BOOT/KERNEL.EXE
-)
+# Build the volume driver with the same ABI as the kernel.
+target_sources(KERNEL.EXE PRIVATE ../efs/src/efs.c)
+target_include_directories(KERNEL.EXE PRIVATE ../efs/include ../curses/upstream)
+set_source_files_properties(../efs/src/efs.c PROPERTIES COMPILE_OPTIONS "-O2")

@@ -20,8 +20,11 @@ BOOLEAN DiskControllerInit(VOID);
 DiskBusType DiskGetActiveBus(VOID);
 
 unsigned DiskCount(void);
+// Addressable sectors for installation. Returns FALSE for unsupported geometry.
+BOOLEAN DiskIdentify(unsigned disk, UINT32 *sectors, char model[41], char serial[21]);
 BOOLEAN DiskReadSectors(unsigned disk, UINT64 Lba, UINT32 SectorCount, VOID *Buffer);
 
+BOOLEAN DiskFlush(unsigned disk);
 BOOLEAN DiskWriteSectors(unsigned disk, UINT64 Lba, UINT32 SectorCount, const VOID *Buffer);
 
 

@@ -17,6 +17,7 @@
 #include "emu2.h"
 #include "jit.h"
 #include "fs.h"
+#include "installer.h"
 #include "keyboard.h"
 #include "os_api.h"
 #include "thread.h"
@@ -590,7 +591,7 @@ _READ_WRITE_RETURN_TYPE read(int file, void *buf, size_t len) {
     if (len == 0) return 0;
 
     if (file == 0) {
-        if (gInEmu2) {
+        if (gInEmu2 || InstallerActive) {
             size_t count = 0;
             CHAR8 c = 0;
             while (count < len && KbdTryGetChar(&c)) {
@@ -1181,7 +1182,8 @@ int rename(const char *oldpath, const char *newpath) {
         }
 
         FsDirEntry target;
-        if (FsFindPath((const CHAR8 *)newpath, &target)) {
+        if (FsPathDrive(oldpath) != FsPathDrive(newpath)) { errno = EXDEV; return -1; }
+        if (!FsIsEfs(src.Drive) && FsFindPath((const CHAR8 *)newpath, &target)) {
             if (target.Attributes & 0x01) { // Read-only attribute
                 errno = EACCES;
                 return -1;

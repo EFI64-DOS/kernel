@@ -78,6 +78,7 @@ static BOOLEAN IdeWaitReady(UINT16 ioBase) {
 }
 
 static UINT8 ideBlock[4];
+static UINT16 ideIdentify[4][256];
 
 // A write must complete before another command (including CACHE FLUSH).
 static BOOLEAN IdeComplete(UINT16 port) {
@@ -117,7 +118,7 @@ static BOOLEAN IdeProbeDrive(unsigned device) {
 
     if (!IdeWaitReady(ioBase)) return FALSE;
 
-    UINT16 identify[256];
+    UINT16 *identify = ideIdentify[device];
     for (int i = 0; i < 256; i++) identify[i] = inw(ioBase);
     // Negotiate up to 8 KiB per DRQ. Older devices retain ordinary PIO.
     ideBlock[device] = 1;
@@ -312,7 +313,7 @@ static BOOLEAN AhciInitPort(UINT64 abar) {
     return ahciCount != 0;
 }
 
-static BOOLEAN AhciReadSectors(UINT64 lba, UINT32 count, void *buffer) {
+static BOOLEAN AhciReadSectors(UINT64 lba, UINT32 count, void *buffer, BOOLEAN identify) {
     if (!gAhciPort || count == 0) return FALSE;
 
     UINT8 *dst = (UINT8 *)buffer;
@@ -340,7 +341,7 @@ static BOOLEAN AhciReadSectors(UINT64 lba, UINT32 count, void *buffer) {
         FisRegH2D *fis = (FisRegH2D *)tbl->cfis;
         fis->fis_type = 0x27;
         fis->c        = 1;
-        fis->command  = 0x25; // ATA READ DMA EXT (48-bit LBA)
+        fis->command  = identify ? 0xec : 0x25; // IDENTIFY DEVICE or READ DMA EXT
         fis->device   = 1 << 6;
         fis->lba0     = (UINT8)(lba & 0xFF);
         fis->lba1     = (UINT8)((lba >> 8) & 0xFF);
@@ -437,6 +438,35 @@ BOOLEAN DiskControllerInit(VOID) {
 DiskBusType DiskGetActiveBus(VOID) {
     return gActiveBus;
 }
+static void IdentifyText(const UINT16 *words, char *out, unsigned length) {
+    for (unsigned i=0; i<length; ++i) {
+        UINT8 c = words[i/2] >> ((i&1) ? 0 : 8);
+        out[i] = c >= 32 && c < 127 ? c : ' ';
+    }
+    while (length && out[length-1]==' ') --length;
+    out[length]=0;
+}
+
+BOOLEAN DiskIdentify(unsigned disk, UINT32 *sectors, char model[41], char serial[21]) {
+    UINT16 words[256];
+    if (disk >= DiskCount()) return FALSE;
+    if (disk < ideCount) memcpy(words, ideIdentify[ideDevices[disk]], sizeof words);
+    else {
+        ahciIndex = disk - ideCount;
+        if (!AhciReadSectors(0, 1, words, TRUE)) return FALSE;
+    }
+    if (!(words[49] & (1<<9)) || ((words[106] & 0xd000) == 0x5000 &&
+        (words[117] != 256 || words[118]))) return FALSE;
+    UINT64 count = words[60] | ((UINT64)words[61]<<16);
+    if (words[83] & (1<<10)) memcpy(&count, words+100, sizeof count);
+    // Never truncate a disk to the limits of MBR or the IDE PIO driver.
+    if (!count || count > 0xffffffffULL || (disk < ideCount && count > (1U<<28))) return FALSE;
+    *sectors = (UINT32)count;
+    IdentifyText(words+27, model, 40);
+    IdentifyText(words+10, serial, 20);
+    return TRUE;
+}
+
 BOOLEAN DiskReadSectors(unsigned disk, UINT64 Lba, UINT32 SectorCount, VOID *Buffer) {
     if (disk >= DiskCount() || !Buffer || !SectorCount) return FALSE;
     if (disk < ideCount) {
@@ -444,7 +474,7 @@ BOOLEAN DiskReadSectors(unsigned disk, UINT64 Lba, UINT32 SectorCount, VOID *Buf
         return IdeReadSectors(Lba, SectorCount, Buffer);
     }
     ahciIndex = disk - ideCount;
-    return AhciReadSectors(Lba, SectorCount, Buffer);
+    return AhciReadSectors(Lba, SectorCount, Buffer, FALSE);
 }
 
 static BOOLEAN IdeWriteSectors(UINT64 lba, UINT32 count, const void *buffer) {
@@ -528,6 +558,29 @@ static BOOLEAN AhciWriteSectors(UINT64 lba, UINT32 count, const void *buffer) {
         count -= chunk;
     }
     return TRUE;
+}
+
+BOOLEAN DiskFlush(unsigned disk) {
+    if (disk >= DiskCount()) return FALSE;
+    if (disk < ideCount) return TRUE; // IdeWriteSectors issues CACHE FLUSH.
+    ahciIndex = disk - ideCount;
+    HbaCmdHeader *header = (HbaCmdHeader *)gAhciCmdList;
+    HbaCmdTable *table = (HbaCmdTable *)gAhciCmdTable;
+    memset(table, 0, sizeof(*table));
+    header->cfl = sizeof(FisRegH2D) / sizeof(UINT32);
+    header->w = 0;
+    header->prdtl = 0;
+    header->prdbc = 0;
+    FisRegH2D *fis = (FisRegH2D *)table->cfis;
+    fis->fis_type = 0x27;
+    fis->c = 1;
+    fis->command = 0xea; // FLUSH CACHE EXT
+    gAhciPort->is = 0xffffffff;
+    __asm__ volatile("" ::: "memory");
+    gAhciPort->ci = 1;
+    while (gAhciPort->ci & 1)
+        if (gAhciPort->is & (1U << 30)) return FALSE;
+    return !(gAhciPort->is & (1U << 30));
 }
 
 BOOLEAN DiskWriteSectors(unsigned disk, UINT64 Lba, UINT32 SectorCount, const VOID *Buffer) {

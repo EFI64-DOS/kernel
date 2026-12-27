@@ -17,6 +17,7 @@
 #include <serial.h>
 #include "thread.h"
 
+#include "installer.h"
 extern void ClockInit(void);
 extern int RunDosProgram(int argc, char **argv);
 extern const char *GetCurrentWorkingDir(void);
@@ -29,6 +30,69 @@ static void FatFlushThread(void *arg) {
         (void)FsFlushWrites();
         ThreadYield();
     }
+}
+
+// Parse one DOS path, preserving backslashes and spaces inside quotes.
+static char *FileArg(char **line) {
+    char *p = *line;
+    while (*p == ' ' || *p == '\t') ++p;
+    char *start = p;
+    if (*p == '"') {
+        start = ++p;
+        while (*p && *p != '"') ++p;
+        if (!*p) return NULL;
+    } else while (*p && *p != ' ' && *p != '\t') ++p;
+    if (*p) *p++ = 0;
+    while (*p == ' ' || *p == '\t') ++p;
+    *line = p;
+    return *start ? start : NULL;
+}
+
+static BOOLEAN FileCommand(char *line) {
+    size_t len = strcspn(line, " \t");
+    static const char *const names[] = {"type", "copy", "mkdir", "del", "ren"};
+    unsigned cmd = 0;
+    while (cmd < sizeof names / sizeof names[0] &&
+           (strlen(names[cmd]) != len || strncasecmp(names[cmd], line, len))) ++cmd;
+    if (cmd == sizeof names / sizeof names[0]) return FALSE;
+    char *args = line + len;
+    char *src = FileArg(&args);
+    BOOLEAN pair = cmd == 1 || cmd == 4;
+    char *dst = pair ? FileArg(&args) : NULL;
+    if (!src || (pair && !dst) || *args) {
+        printf("Usage: %s path%s\n", names[cmd], pair ? " destination" : "");
+        return TRUE;
+    }
+    FsDirEntry entry, target;
+    BOOLEAN ok = FALSE;
+    if (cmd == 2) {
+        ok = !FsFindPath((CHAR8 *)src, &entry) && FsCreatePath((CHAR8 *)src, TRUE, NULL);
+    } else if (!FsFindPath((CHAR8 *)src, &entry)) {
+        printf("File not found\n");
+        return TRUE;
+    } else if (pair && FsFindPath((CHAR8 *)dst, &target)) {
+        printf("Destination already exists\n");
+        return TRUE;
+    } else if (cmd == 4) {
+        ok = FsRenamePath((CHAR8 *)src, (CHAR8 *)dst);
+    } else if (!entry.IsDirectory && cmd == 3) {
+        ok = !(entry.Attributes & 1) && FsDeletePath((CHAR8 *)src);
+    } else if (!entry.IsDirectory) {
+        UINT8 *buf = malloc((size_t)entry.FileSize + 1);
+        if (buf && FsReadFile(&entry, buf, entry.FileSize) == entry.FileSize) {
+            if (!dst) {
+                buf[entry.FileSize] = 0;
+                printf("%s\n", (char *)buf);
+                ok = TRUE;
+            } else if (FsCreatePath((CHAR8 *)dst, FALSE, &target)) {
+                ok = FsWriteFile(&target, buf, entry.FileSize);
+                if (!ok) FsDeletePath((CHAR8 *)dst);
+            }
+        }
+        free(buf);
+    }
+    if (!ok || !FsFlushWrites()) printf("%s failed\n", names[cmd]);
+    return TRUE;
 }
 
 static void CmdDir(const char *arg) {
@@ -224,27 +288,21 @@ int KernelShell(const BootInfo *info) {
     setvbuf(stderr, NULL, _IONBF, 0);
 
     BOOLEAN cdBoot = info->BootDrivePartitionLba == BOOT_FROM_CDROM;
-    BOOLEAN fatMounted = FALSE;
-    if (DiskControllerInit()) {
-        printf("Storage initialized (Bus=%d)\n", DiskGetActiveBus());
-        if (FsMount()) {
-            for (unsigned i = 0; i < FsFatCount(); ++i)
-                printf("%c: FAT volume mounted\n", 'C' + i);
-            fatMounted = TRUE;
-        } else {
-            printf("WARNING: Failed to mount FAT partition.\n");
-        }
-    } else if (!cdBoot) {
-        printf("WARNING: No disk controller found.\n");
-    }
-
-    BOOLEAN cdMounted = FsFatCount() < 24 && IsoMount(cdBoot);
+    BOOLEAN disks = DiskControllerInit();
+    if (disks) printf("Storage initialized (Bus=%d)\n", DiskGetActiveBus());
+    BOOLEAN cdMounted = IsoMount(cdBoot);
+    BOOLEAN diskMounted = FsMount(cdBoot, info->Startup.volumeId);
+    if (diskMounted) {
+        for (unsigned i=0; i<FsFatCount(); ++i)
+            printf("%c: %s volume mounted%s\n", 'C'+i, FsIsEfs(i+2) ? "EFS" : "FAT",
+                   cdBoot && !i ? " (read-only)" : "");
+    } else printf("WARNING: Failed to mount the system volume.\n");
     if (cdMounted)
         printf("%c: ISO9660 CD-ROM mounted (read-only)\n", 'C' + FsFatCount());
 
     ThreadInit();
     KbdStartWorker();
-    if (fatMounted && ThreadCreate(FatFlushThread, NULL, 16384) < 0)
+    if (diskMounted && ThreadCreate(FatFlushThread, NULL, 16384) < 0)
         printf("WARNING: FAT write-back thread unavailable.\n");
 
     printf("Welcome to EFI64-DOS!\n\n");
@@ -253,17 +311,8 @@ int KernelShell(const BootInfo *info) {
     unsigned pending = 0;
     BOOLEAN echo = TRUE;
     char *script = NULL;
-    if (cdBoot) {
-        char root[] = "C:\\";
-        root[0] += FsFatCount();
-        if (cdMounted && !chdir(root)) script = LoadAutoexec();
-        else {
-            printf("Boot CD unavailable. Skipping startup commands.\n");
-            pending = startup->count;
-        }
-    } else if (fatMounted) {
-        script = LoadAutoexec();
-    }
+    if (diskMounted) script = LoadAutoexec();
+    else pending = startup->count;
 
     char line[BOOT_LINE_SIZE];
     while (1) {
@@ -289,6 +338,8 @@ int KernelShell(const BootInfo *info) {
                 if (fromScript) script = NULL;
                 printf("Invalid drive\n");
             }
+        } else if (FileCommand(line)) {
+            continue;
         } else if (!strcasecmp(line, "echo.")) {
             printf("\n");
         } else if (!strcasecmp(line, "cls")) {
@@ -297,8 +348,10 @@ int KernelShell(const BootInfo *info) {
             printf("%s\n", line[4] ? line + 5 : "");
         } else if (!strcasecmp(line, "ver")) {
             printf("EFI64-DOS Version 0.1 (x86_64 Native)\n");
+        } else if (!strcasecmp(line, "install")) {
+            RunInstaller();
         } else if (!strcasecmp(line, "help")) {
-            printf("Available commands: ver, help, cls, echo, dir [path], cd, C:, D:, dos, java, cpu [386|486], video [vga|voodoo3], bootc [rw]\n");
+            printf("Available commands: ver, help, install, cls, echo, dir [path], type, copy, mkdir, del, ren, cd, C:, D:, dos, java, cpu [386|486], video [vga|voodoo3], bootc [rw]\n");
         } else if (!strncasecmp(line, "video", 5) && (!line[5] || line[5] == ' ')) {
             if (!strcasecmp(line, "video voodoo3")) v3_enabled = 1;
             else if (!strcasecmp(line, "video vga")) v3_enabled = 0;
