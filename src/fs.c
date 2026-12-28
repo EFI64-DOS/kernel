@@ -911,19 +911,22 @@ BOOLEAN FsReadEsp(UINT32 sector, UINT32 count, VOID *buffer) {
 
 // The installer writes a contiguous ESP/EFS pair. Verify the complete
 // table before using either copy to identify the installation source.
-static int readBootGpt(unsigned disk, UINT32 capacity, int backup, GptEntry *entries) {
+int GptReadCopy(unsigned disk, UINT32 capacity, int backup, GptHeader *header, GptEntry *entries) {
+    if (capacity <= 2*GPT_TAIL+1) return 0;
     UINT8 sector[512];
     UINT32 lba = backup ? capacity-1 : 1;
     if (!ReadDisk(disk, lba, 1, sector)) return 0;
     GptHeader h;
     memcpy(&h, sector, sizeof h);
+    *header = h;
     UINT32 expected = h.HeaderCrc32;
     h.HeaderCrc32 = 0;
     return h.Signature == GPT_MAGIC && h.Revision == 0x10000 && h.HeaderSize == sizeof h &&
         h.CurrentLba == lba && h.BackupLba == (backup ? 1 : capacity-1) &&
         h.PartitionEntriesLba == (backup ? capacity-GPT_TAIL : 2) &&
         h.NumPartitionEntries == GPT_COUNT && h.SizeOfPartitionEntry == sizeof(GptEntry) &&
-        h.FirstUsableLba == 2+GPT_TABLE_SECTORS && h.LastUsableLba == capacity-GPT_TAIL-1 &&
+        h.FirstUsableLba >= 2+GPT_TABLE_SECTORS && h.LastUsableLba < capacity-GPT_TAIL &&
+        h.FirstUsableLba <= h.LastUsableLba && !h.Reserved &&
         crc32(0, (const Bytef *)&h, sizeof h) == expected &&
         ReadDisk(disk, h.PartitionEntriesLba, GPT_TABLE_SECTORS, entries) &&
         crc32(0, (const Bytef *)entries, GPT_TABLE_SECTORS*512) == h.PartitionEntriesCrc32;
@@ -932,20 +935,21 @@ static int readBootGpt(unsigned disk, UINT32 capacity, int backup, GptEntry *ent
 static int bootPair(unsigned disk, UINT32 id, UINT32 *start, UINT32 *sectors,
                     UINT32 *esp, UINT32 *length) {
     static GptEntry entries[GPT_COUNT];
+    GptHeader h;
     UINT32 capacity;
     char model[41], serial[21];
     if (!DiskIdentify(disk, &capacity, model, serial) || capacity <= 2*GPT_TAIL+1 ||
-        (!readBootGpt(disk,capacity,0,entries) && !readBootGpt(disk,capacity,1,entries)))
+        (!GptReadCopy(disk,capacity,0,&h,entries) && !GptReadCopy(disk,capacity,1,&h,entries)))
         return 0;
     for (unsigned i=0; i<GPT_COUNT; ++i) {
         GptEntry *e = entries+i;
         if (memcmp(e->TypeGuid,GptEfsType,16) || e->FirstLba > e->LastLba ||
-            e->LastLba >= capacity-GPT_TAIL || e->FirstLba < 2+GPT_TABLE_SECTORS ||
+            e->LastLba > h.LastUsableLba || e->FirstLba < h.FirstUsableLba ||
             !ReadDisk(disk,e->FirstLba,1,gSectorBuf) || memcmp(gSectorBuf,"EFS1",4) ||
             (id && memcmp(gSectorBuf+64,&id,4))) continue;
         for (unsigned j=0; j<GPT_COUNT; ++j) {
             GptEntry *a = entries+j;
-            if (memcmp(a->TypeGuid,GptEspType,16) || a->FirstLba < 2+GPT_TABLE_SECTORS ||
+            if (memcmp(a->TypeGuid,GptEspType,16) || a->FirstLba < h.FirstUsableLba ||
                 a->FirstLba > a->LastLba || a->LastLba != e->FirstLba-1) continue;
             *start = e->FirstLba;
             *sectors = e->LastLba-e->FirstLba+1;

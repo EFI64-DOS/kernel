@@ -4,12 +4,12 @@ The x86-64 kernel provides the [shell](src/kmain.c), [EDOS loader](src/edos.c), 
 
 The kernel mounts FAT and [EFS](https://github.com/EFI64-DOS/efs) volumes on DOS drive letters. It probes raw disks, MBR partitions and GPT entries. EFS uses 4096-byte blocks and the existing 512-byte disk callbacks. Rebuild `bootdisk` or `bootiso` after changing `KERNEL.EXE`. See the [shell examples](https://github.com/EFI64-DOS/system#boot-volumes-and-file-commands).
 
-The boot EFS is mounted first as `C:`. On installer-created GPT disks the kernel checks the GPT header and entry CRCs, falls back to the backup copy and matches the boot volume ID to an EFS partition with type GUID `31534645-64ed-4f53-9a18-693850ed82b6`. The preceding ESP supplies installer boot files. The built-in [installer](https://github.com/EFI64-DOS/installer) uses the PDCursesMod port and kernel disk drivers. Select the install menu option or run `install`. See the [partitioning and installation guide](https://github.com/EFI64-DOS/system#install-efi64-dos) before changing a disk.
+The boot EFS is mounted first as `C:`. On GPT disks the kernel checks the GPT header and entry CRCs, falls back to the backup copy and matches the boot volume ID to an EFS partition with type GUID `31534645-64ed-4f53-9a18-693850ed82b6`. The preceding ESP supplies installer boot files. The built-in [installer](https://github.com/EFI64-DOS/installer) uses the PDCursesMod port and kernel disk drivers. Select the install menu option or run `install`. See the [partitioning and installation guide](https://github.com/EFI64-DOS/system#install-efi64-dos) before changing a disk.
 
 ## Ethernet and time
 
 The [net repository](https://github.com/EFI64-DOS/net) supplies the PCI HAL
-and polled Ethernet drivers. Run `net` to open the adapters and `net off` to
+and polled Intel, Realtek and NVIDIA nForce Ethernet drivers. Run `net` to open the adapters and `net off` to
 release them. See [network time](https://github.com/EFI64-DOS/system#network-time)
 for shell configuration.
 

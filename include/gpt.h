@@ -43,3 +43,6 @@ static const UINT8 GptEspType[16] = {
 static const UINT8 GptEfsType[16] = {
     0x45,0x46,0x53,0x31,0xed,0x64,0x53,0x4f,0x9a,0x18,0x69,0x38,0x50,0xed,0x82,0xb6
 };
+
+// Standard EFI64-DOS GPT geometry. The installer requires matching copies.
+int GptReadCopy(unsigned disk, UINT32 capacity, int backup, GptHeader *header, GptEntry *entries);
