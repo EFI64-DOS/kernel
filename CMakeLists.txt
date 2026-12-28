@@ -15,8 +15,8 @@ set_source_files_properties(src/clock.c src/ntp.c src/user.c src/proc.c PROPERTI
 
 add_executable(KERNEL.EXE
     src/clock.c src/ntp.c src/crt0.S src/kmain.c src/exception.c src/x64_exception.S
-    src/dev.c src/proc.c src/tty.c src/basic_io.c src/syscalls.c src/fs.c src/iso9660.c src/keyboard.c
-    src/disk_controller.c src/exec.c src/edos.c src/vmm.c src/user_cpu.c src/user_entry.S src/user.c src/user_fd.c src/thread.c src/pthread.c
+    src/account.c src/dev.c src/proc.c src/tty.c src/basic_io.c src/syscalls.c src/fs.c src/iso9660.c src/keyboard.c
+    src/disk_controller.c src/exec.c src/edos.c src/vmm.c src/pmm.c src/user_cpu.c src/user_entry.S src/user.c src/user_fd.c src/thread.c src/pthread.c
     src/cxx_runtime.cpp src/dirent_bridge.c)
 target_link_libraries(KERNEL.EXE PRIVATE
         kernel_platform serial efi64dos_printf emu2 zlib avian

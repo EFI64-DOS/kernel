@@ -12,6 +12,7 @@ typedef struct KbdStream {
 } KbdStream;
 
 KbdStream *KbdSwitchStream(KbdStream *next);
+void KbdSecret(int enabled);
 int KbdPollEvent(KbdEvent *event);
 
 #define KBD_DATA_PORT   0x60

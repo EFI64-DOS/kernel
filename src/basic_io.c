@@ -1,3 +1,5 @@
+#include "proc.h"
+#include <stdio.h>
 #include <efi/efi.h>
 #include <string.h>
 #include "bootinfo.h"
@@ -555,6 +557,11 @@ void kvprintf(const char * format, __builtin_va_list args) {
 void kprintf(const char * restrict format, ...) {
     __builtin_va_list args;
     __builtin_va_start(args, format);
+    char message[512];
+    __builtin_va_list copy;
+    __builtin_va_copy(copy,args);
+    if (vsnprintf(message,sizeof message,format,copy)>0) KlogWrite(message);
+    __builtin_va_end(copy);
     kvprintf(format, args);
     __builtin_va_end(args);
 }

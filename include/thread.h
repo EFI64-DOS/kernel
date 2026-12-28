@@ -12,6 +12,7 @@ int  ThreadCurrentId(void);
 void ThreadInit(void);
 int  ThreadCreate(ThreadEntryFn entry, void *arg, size_t stackSize);
 void ThreadYield(void);
+void ThreadUserTick(void);
 
 // Single CPU, interrupts disabled. Each wake runs one bounded callback on
 // its own stack. The callback must never block, allocate or yield.

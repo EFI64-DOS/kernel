@@ -15,7 +15,7 @@ typedef enum {
 
 typedef struct {
     ThreadSpace space;
-    unsigned tty;
+    unsigned tty, sliceTicks;
     ThreadState state;
     uint64_t   *rsp;
     uint8_t    *stackBase;
@@ -41,8 +41,10 @@ int ThreadCurrentId(void) {
 }
 
 extern void ThreadStart(void);
+static void InterruptWorker(void *arg);
 
 void ThreadTrampoline(ThreadEntryFn fn, void *arg) {
+    if (fn != InterruptWorker) __asm__ volatile("sti" ::: "memory");
     reapStack();
     fn(arg);
     retiredStack = gThreads[gCurrentThread].stackBase;
@@ -157,7 +159,14 @@ ThreadSpace ThreadBind(ThreadSpace space) {
     return old;
 }
 
+// The PIT runs at 250 Hz. Only calls from a saved CPL3 IRQ frame count.
+void ThreadUserTick(void) {
+    KThread *thread = &gThreads[gCurrentThread];
+    if (++thread->sliceTicks >= 2) ThreadYield();
+}
+
 void ThreadYield(void) {
+    gThreads[gCurrentThread].sliceTicks = 0;
     if (gThreads[gCurrentThread].state != THREAD_UNUSED) TtyService();
     int prev = gCurrentThread;
     int next = -1;
@@ -181,8 +190,8 @@ void ThreadYield(void) {
     gCurrentThread = next;
     TtyBind(gThreads[next].tty);
     UserActivate(gThreads[next].space);
-    if (flags & 512) __asm__ volatile("sti":::"memory");
-
+    // Publish the new binding and stack atomically to the keyboard worker.
     SwitchContext(&gThreads[prev].rsp, gThreads[next].rsp);
+    if (flags & 512) __asm__ volatile("sti":::"memory");
     reapStack();
 }

@@ -64,7 +64,11 @@ The separately licensed data in `include/console_glyphs.h` is an ASCII bitmap su
    checks the complete user range, direction, bounded strings and descriptor
    ownership. SYSRETQ uses sanitized flags and checks both return addresses.
 3. **Lifetime.** Shell launches and synchronous Spawn borrow the caller's
-   thread. Fork creates a new thread and private memory copy.
+   thread. Fork creates a private kernel stack and page tables. Managed user
+   frames share references in [pmm.c](src/pmm.c). Writable leaves become
+   read-only CoW entries in both trees. A write fault or a kernel copy to a
+   user buffer resolves sharing one page at a time. Read-only executable
+   pages stay read-only and the terminal framebuffer stays shared.
    Exec prepares the replacement while the calling address space is active
    and releases the old image after returning to the supervisor stack.
    [thread.c](src/thread.c) binds a private CR3 and RSP0 for each invocation,
@@ -81,7 +85,7 @@ This first implementation requires one CPU, four-level paging, an
 identity-mapped boot heap and SYSCALL support. Stack guards are unmapped.
 Data and stacks use NX when available. PE images need page-aligned sections,
 no writable code and DIR64 relocations if rebased. Native apps still share
-the filesystem. Timer interrupts time-slice Ring 3 execution. Kernel code
+the filesystem. Each Ring 3 thread gets two 250 Hz PIT ticks (8 ms) per slice. Kernel code
 still yields cooperatively. There are no CPU quotas.
 
 [Virtual terminals](src/tty.c) start on demand with Ctrl-Alt-F1 through
@@ -109,9 +113,39 @@ load averages use one-second exponential updates. See the
 [process file formats](https://github.com/EFI64-DOS/system/blob/main/NATIVE_C.md#process-files).
 
 Ordinary signals stay within the caller's terminal. `SYS_KILL_NAMED`
-allows a named signal across terminals on this single-user OS. The
+allows a named signal across terminals. Only root may signal other users. The
 kernel checks the current executable name and rejects terminal leaders,
 the calling process and names that would be truncated.
+
+## Logging and storage
+
+`FsSerialPrintf` and `kprintf` append to a 64 KiB circular buffer. Each
+`/proc/kmsg` open takes a snapshot. `dmesg -c` prints it and requests a
+root-only clear. Timestamps use monotonic milliseconds from clock startup.
+
+The controller caches 256 4 KiB blocks by disk and LBA. Sector validity masks
+permit short reads at the end of the disk. A write invalidates all overlapping
+lines before issuing I/O. The existing FAT write queue takes precedence over
+the cache. Read `CacheHits` and `CacheMisses` from `/proc/meminfo`.
+The background disk worker also services lwIP at roughly 10 ms intervals.
+`net_polls` in `/proc/stat` counts its calls, independently of shell input.
+
+## Out-of-memory handling
+
+Native process, file and pipe allocations leave up to 2 MiB of heap growth
+space for kernel work. If a shared allocation fails and the operation cannot
+recover, the kernel lets the syscall unwind and sends the requester SIGKILL.
+A failed fork also targets its live, eligible descendants. The console and
+serial log identify the victim. The parent can collect its status with waitpid.
+
+Terminal leaders, Setup and restricted compiler clients are protected. When
+a terminal leader cannot fork and at most one eighth of the heap is free,
+the kernel targets the largest eligible job by image, stack and arena size
+across all terminals. The failed fork returns ENOMEM and can be retried.
+
+Exhausting a program's private Newlib arena still returns ENOMEM. Kernel-only
+allocation failures retain their fatal diagnostic. See the test repository
+for the disposable QEMU pressure image.
 
 ## Process regression program
 
@@ -127,5 +161,11 @@ python3 qemu/make_boot_disk.py "$d/legacy/fatboot.bin" "$d/BOOTX64.EFI" "$d/KERN
 qemu-system-x86_64 -m 512 -nic none -drive file="$d/process.img",format=raw,if=ide,snapshot=on
 ```
 
-Choose the DOS prompt and run `proc $$` to verify that the parent PID matches BusyBox. Expect `PROCESS TEST PASS` and exit code
+Choose the DOS prompt, run `cp /bin/proc.exe /proc.exe` for the test’s relative exec and open calls, then run `proc $$` to verify that the parent PID matches BusyBox. Expect `PROCESS TEST PASS` and exit code
 zero. The program re-executes itself and needs the exact filename above.
+
+The same probe project builds `PERM.EXE` and `SPIN.EXE`. Run `perm` as
+root on a disposable writable disk to exercise ownership, mode bits,
+credential inheritance and privileged calls. Start `spin &` as the first
+job, compare two reads of `/proc/stat`, switch to tty2 and run `ps`,
+then return to tty1 and use `kill %1`. The probe never yields voluntarily.

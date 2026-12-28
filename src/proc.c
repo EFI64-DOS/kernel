@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "proc.h"
+#include "clock.h"
+#include "disk_controller.h"
 #include "fs.h"
 #include "heap.h"
 #include <errno.h>
@@ -10,10 +12,12 @@
 #include <time.h>
 #include <unistd.h>
 
-static const char *const globalFiles[]={"uptime","loadavg","stat","meminfo","self",NULL};
+static const char *const globalFiles[]={"uptime","loadavg","stat","meminfo","kmsg","self",NULL};
 static const char *const processFiles[]={"comm","cmdline","status","stat",NULL};
 static volatile uint64_t userTicks, systemTicks, idleTicks;
 static volatile unsigned load[3];
+static uint64_t networkPolls;
+void ProcNetworkPoll(void) { ++networkPolls; }
 
 // Sample at PIT frequency. A CPU waiting in a polling syscall with no
 // runnable users is idle from the native scheduler's point of view.
@@ -87,11 +91,14 @@ int ProcRead(const char *full,char buf[PROC_BUFSIZE]) {
     if (!leaf) return error(ENOENT);
     if (!*leaf) return error(EISDIR);
     if (!p.pid) {
+        if (!strcmp(leaf,"kmsg")) return KlogSnapshot(NULL);
         if (!strcmp(leaf,"meminfo")) {
             size_t total,available;
             HeapUsage(&total,&available);
-            return snprintf(buf,PROC_BUFSIZE,"MemTotal: %u kB\nMemFree: %u kB\n",
-                (unsigned)(total/1024),(unsigned)(available/1024));
+            UINT64 hits,misses;
+            DiskCacheStats(&hits,&misses);
+            return snprintf(buf,PROC_BUFSIZE,"MemTotal: %u kB\nMemFree: %u kB\nCacheHits: %llu\nCacheMisses: %llu\n",
+                (unsigned)(total/1024),(unsigned)(available/1024),(unsigned long long)hits,(unsigned long long)misses);
         }
         if (!strcmp(leaf,"uptime")) {
             struct timespec now;
@@ -111,9 +118,9 @@ int ProcRead(const char *full,char buf[PROC_BUFSIZE]) {
             return snprintf(buf,PROC_BUFSIZE,"%u.%02u %u.%02u %u.%02u %u/%u %u\n",
                 DECIMAL(a),DECIMAL(b),DECIMAL(c),UserRunnable(),count,latest);
         }
-        return snprintf(buf,PROC_BUFSIZE,"cpu  %llu 0 %llu %llu\nprocs_running %u\n",
+        return snprintf(buf,PROC_BUFSIZE,"cpu  %llu 0 %llu %llu\nprocs_running %u\nnet_polls %llu\n",
             (unsigned long long)userTicks,(unsigned long long)systemTicks,
-            (unsigned long long)idleTicks,UserRunnable());
+            (unsigned long long)idleTicks,UserRunnable(),(unsigned long long)networkPolls);
     }
     if (!strcasecmp(leaf,"comm"))
         return snprintf(buf,PROC_BUFSIZE,"%s\n",p.command.name);
@@ -124,10 +131,10 @@ int ProcRead(const char *full,char buf[PROC_BUFSIZE]) {
     if (!strcasecmp(leaf,"status"))
         return snprintf(buf,PROC_BUFSIZE,
             "Name:\t%s\nState:\t%c\nPid:\t%d\nPPid:\t%d\nPgid:\t%d\nTTY:\ttty%d\n"
-            "VmSize:\t%u kB\nUserTicks:\t%llu\n",
-            p.command.name,p.state,p.pid,p.parent,p.group,p.tty,(unsigned)(p.bytes/1024),
+            "Uid:\t%u\t%u\nGid:\t%u\t%u\nVmSize:\t%u kB\nUserTicks:\t%llu\n",
+            p.command.name,p.state,p.pid,p.parent,p.group,p.tty,p.uid,p.euid,p.gid,p.egid,(unsigned)(p.bytes/1024),
             (unsigned long long)p.ticks);
-    // Linux field numbering through rss. Native pages are eagerly allocated.
+    // Linux field numbering through rss. Shared frames count in each mapping.
     if (!strcasecmp(leaf,"stat"))
         return snprintf(buf,PROC_BUFSIZE,
             "%d (%s) %c %d %d %d %d %d 0 0 0 0 0 %llu 0 0 0 0 0 1 0 %llu %llu %u\n",
@@ -135,4 +142,50 @@ int ProcRead(const char *full,char buf[PROC_BUFSIZE]) {
             (unsigned long long)p.ticks,(unsigned long long)p.start,
             (unsigned long long)p.bytes,(unsigned)(p.bytes/4096));
     return error(ENOENT);
+}
+
+// Single CPU. No allocation or scheduling while updating the ring.
+static char ring[65536];
+static unsigned head, used;
+static int startLine=1;
+static void append(char c) {
+    ring[head++]=c;
+    head%=sizeof ring;
+    if (used<sizeof ring) ++used;
+    startLine=c=='\n';
+}
+
+void KlogWrite(const char *text) {
+    char stamp[32];
+    unsigned ms=ClockUptimeMs();
+    snprintf(stamp,sizeof stamp,"[%u.%03u] ",ms/1000,ms%1000);
+    uintptr_t flags;
+    __asm__ volatile("pushfq; popq %0; cli":"=r"(flags)::"memory");
+    while (*text) {
+        if (startLine) for (char *s=stamp;*s;s++) append(*s);
+        append(*text++);
+    }
+    if (flags&512) __asm__ volatile("sti":::"memory");
+}
+
+int KlogSnapshot(char *out) {
+    uintptr_t flags;
+    __asm__ volatile("pushfq; popq %0; cli":"=r"(flags)::"memory");
+    unsigned len=used, first=(head+sizeof ring-len)%sizeof ring;
+    if (out) {
+        unsigned n=sizeof ring-first;
+        if (n>len) n=len;
+        memcpy(out,ring+first,n);
+        memcpy(out+n,ring,len-n);
+    }
+    if (flags&512) __asm__ volatile("sti":::"memory");
+    return len;
+}
+
+void KlogClear(void) {
+    uintptr_t flags;
+    __asm__ volatile("pushfq; popq %0; cli":"=r"(flags)::"memory");
+    used=head=0;
+    startLine=1;
+    if (flags&512) __asm__ volatile("sti":::"memory");
 }

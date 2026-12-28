@@ -1,4 +1,5 @@
 #include "ip_stack.h"
+#include "proc.h"
 #include "net.h"
 #include "ntp.h"
 #include "clock.h"
@@ -32,6 +33,15 @@ extern int RunJavaClass(int argc, char **argv);
 static void FatFlushThread(void *arg) {
     (void)arg;
     for (;;) {
+        // Keep DHCP and receive processing alive even when no shell is
+        // waiting for keyboard input. Never call lwIP inside an IRQ.
+        static unsigned lastPoll;
+        unsigned now=ClockUptimeMs();
+        if (now-lastPoll>=10) {
+            lastPoll=now;
+            IpPoll();
+            ProcNetworkPoll();
+        }
         (void)FsFlushWrites();
         ThreadYield();
     }

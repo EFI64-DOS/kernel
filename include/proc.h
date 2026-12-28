@@ -12,6 +12,7 @@ typedef struct {
 
 typedef struct {
     int pid, parent, group, tty, foreground, session;
+    unsigned uid,gid,euid,egid;
     char state;
     uint64_t ticks, start, bytes;
     ProcCommand command;
@@ -22,6 +23,11 @@ int UserPid(void);
 unsigned UserRunnable(void);
 void UserSample(void);
 void ProcTick(int user);
+void ProcNetworkPoll(void);
 int ProcPath(const char *path, char full[256]);
 int ProcList(const char *full, char *out, unsigned capacity);
 int ProcRead(const char *full, char buf[PROC_BUFSIZE]);
+
+void KlogWrite(const char *text);
+int KlogSnapshot(char *out);
+void KlogClear(void);

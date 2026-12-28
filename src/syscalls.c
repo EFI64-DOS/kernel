@@ -17,6 +17,7 @@
 
 #include "bootinfo.h"
 #include "heap.h"
+#include "user.h"
 #include "font.h"
 #include "emu2.h"
 #include "jit.h"
@@ -127,7 +128,7 @@ int FsPathDrive(const char *path) {
 
 volatile BOOLEAN    gInEmu2       = FALSE;
 
-typedef struct AllocHeader {
+typedef struct __attribute__((aligned(16))) AllocHeader {
     size_t Size;
     size_t Magic;
     struct AllocHeader *NextFree;
@@ -166,7 +167,15 @@ void *sbrk(ptrdiff_t incr) {
     }
     uintptr_t aligned = ((uintptr_t)gHeapCurr + 15) & ~(uintptr_t)15;
     uint8_t *prevBreak = (uint8_t *)aligned;
-    if (prevBreak > gHeapEnd || incr < 0 || (uintptr_t)incr > (uintptr_t)(gHeapEnd - prevBreak)) {
+    // Keep bump space for cleanup and kernel work. The normal free list
+    // can still satisfy requests even when this boundary has been reached.
+    uint8_t *limit=gHeapEnd;
+    if (UserAllocating() && incr>0) {
+        size_t reserve=(size_t)(gHeapEnd-gHeapStart)/16;
+        if (reserve>(2u<<20)) reserve=2u<<20;
+        limit-=reserve;
+    }
+    if (prevBreak > limit || incr < 0 || (uintptr_t)incr > (uintptr_t)(limit - prevBreak)) {
         errno = ENOMEM;
         return (void *)-1;
     }
@@ -176,7 +185,7 @@ void *sbrk(ptrdiff_t incr) {
 
 void *_sbrk(ptrdiff_t incr) { return sbrk(incr); }
 
-void *HeapTryAlloc(size_t size) {
+static void *allocateBlock(size_t size) {
     if (size == 0) size = 16;
     if (size > SIZE_MAX - 15) {
         errno = ENOMEM;
@@ -197,7 +206,15 @@ void *HeapTryAlloc(size_t size) {
     }
     if (best) {
         AllocHeader *hdr = *best;
-        *best = hdr->NextFree;
+        // Do not consume a recovered multi-megabyte arena for a small fd.
+        if (hdr->Size-size >= sizeof(AllocHeader)+16) {
+            AllocHeader *tail=(AllocHeader *)((uint8_t *)(hdr+1)+size);
+            *tail=(AllocHeader){hdr->Size-size-sizeof(*tail),FREE_BLOCK_MAGIC,hdr->NextFree};
+            *best=tail;
+            hdr->Size=size;
+        } else {
+            *best=hdr->NextFree;
+        }
         hdr->Magic = ALLOC_MAGIC;
         hdr->NextFree = NULL;
         return hdr+1;
@@ -220,9 +237,15 @@ void *HeapTryAlloc(size_t size) {
     return (void *)(hdr + 1);
 }
 
+void *HeapTryAlloc(size_t size) {
+    void *result=allocateBlock(size);
+    if (!result) UserAllocationFailed(size);
+    return result;
+}
+
 void *malloc(size_t size) {
     void *result = HeapTryAlloc(size);
-    if (!result) KernelMemoryAllocationFailure(size);
+    if (!result && !UserAllocating()) KernelMemoryAllocationFailure(size);
     return result;
 }
 
@@ -231,21 +254,37 @@ void free(void *ptr) {
     AllocHeader *hdr = ((AllocHeader *)ptr) - 1;
     if (hdr->Magic != ALLOC_MAGIC) return;
 
-    // If this block is at the very top of the bump heap, shrink gHeapCurr directly!
-    uint8_t *blockEnd = (uint8_t *)(hdr + 1) + hdr->Size;
-    if (blockEnd == gHeapCurr) {
-        gHeapCurr = (uint8_t *)hdr;
-        return;
+    // Address order lets us join both neighbours without extra metadata.
+    // This matters when an entire process tree releases interleaved pages.
+    AllocHeader **link = &gFreeList, **before = NULL;
+    while (*link && (uintptr_t)*link < (uintptr_t)hdr) {
+        before = link;
+        link = &(*link)->NextFree;
     }
-
-    hdr->Magic    = FREE_BLOCK_MAGIC;
-    hdr->NextFree = gFreeList;
-    gFreeList     = hdr;
+    hdr->Magic = FREE_BLOCK_MAGIC;
+    hdr->NextFree = *link;
+    *link = hdr;
+    if (before && (uint8_t *)(*before + 1) + (*before)->Size == (uint8_t *)hdr) {
+        (*before)->Size += sizeof(*hdr) + hdr->Size;
+        (*before)->NextFree = hdr->NextFree;
+        link = before;
+        hdr = *link;
+    }
+    AllocHeader *next = hdr->NextFree;
+    if (next && (uint8_t *)(hdr + 1) + hdr->Size == (uint8_t *)next) {
+        hdr->Size += sizeof(*next) + next->Size;
+        hdr->NextFree = next->NextFree;
+    }
+    if ((uint8_t *)(hdr + 1) + hdr->Size == gHeapCurr) {
+        *link = NULL;
+        gHeapCurr = (uint8_t *)hdr;
+    }
 }
 
 void *calloc(size_t nmemb, size_t size) {
     if (size && nmemb > SIZE_MAX / size) {
-        KernelMemoryAllocationFailure(SIZE_MAX);
+        if (UserAllocating()) UserAllocationFailed(SIZE_MAX);
+        else KernelMemoryAllocationFailure(SIZE_MAX);
         errno = ENOMEM;
         return NULL;
     }
@@ -256,6 +295,7 @@ void *calloc(size_t nmemb, size_t size) {
 }
 
 void *realloc(void *ptr, size_t size) {
+    if (size>SIZE_MAX-15) { errno=ENOMEM; return NULL; }
     if (!ptr) return malloc(size);
     if (size == 0) { free(ptr); return NULL; }
 
@@ -476,9 +516,11 @@ int open(const char *name, int flags, ...) {
         int fd=AllocFileSlot();
         if (fd<0) { errno=EMFILE; return -1; }
         OpenFileSlot *slot=gOpenFiles+fd;
-        slot->DataCache=HeapTryAlloc(size+1);
+        int log=!strcasecmp(full,"C:/proc/kmsg");
+        slot->DataCache=HeapTryAlloc(log ? 65537 : size+1);
         if (!slot->DataCache) { errno=ENOMEM; return -1; }
-        memcpy(slot->DataCache,data,size);
+        if (log) size=KlogSnapshot((char *)slot->DataCache);
+        else memcpy(slot->DataCache,data,size);
         slot->DataCache[size]=0;
         slot->Capacity=size+1;
         slot->Size=size;
@@ -487,9 +529,16 @@ int open(const char *name, int flags, ...) {
     }
     if (wantWrite && FsIsCdPath(name)) { errno = EROFS; return -1; }
     if (wantWrite) {
+        unsigned mode=0644;
+        if (flags&O_CREAT) {
+            va_list ap;
+            va_start(ap,flags);
+            mode=va_arg(ap,int)&0755;
+            va_end(ap);
+        }
         FsDirEntry entry;
         if (!FsFindPath((const CHAR8 *)name, &entry)) {
-            if (!(flags & O_CREAT) || !FsCreatePath((const CHAR8 *)name, FALSE, &entry)) {
+            if (!(flags & O_CREAT) || !FsCreateMode((const CHAR8 *)name,FALSE,&entry,mode)) {
                 errno = (flags & O_CREAT) ? ENOSPC : ENOENT;
                 return -1;
             }
@@ -607,6 +656,18 @@ static int CommitOpenFile(int file) {
         return -1;
     }
 
+    // EFS writes use paths. Do not commit a stale buffer over a file
+    // replaced by another owner while a descriptor was open.
+    if (slot->Dirty && slot->Entry.EfsPath[0]) {
+        FsDirEntry current;
+        char path[260];
+        snprintf(path,sizeof path,"%c:%s",'A'+slot->Entry.Drive,slot->Entry.EfsPath);
+        if (!FsFindPath((CHAR8 *)path,&current) || current.uid!=slot->Entry.uid ||
+            current.gid!=slot->Entry.gid || current.permissions!=slot->Entry.permissions) {
+            errno=EACCES;
+            return -1;
+        }
+    }
     if (slot->Dirty && slot->Writable && slot->RamIndex < 0 &&
         !FsWriteFile(&slot->Entry, slot->DataCache, slot->Size)) {
         errno = EIO;
@@ -844,6 +905,16 @@ int fstat(int file, struct stat *st) {
 
     UINT32 totalSize = (slot->RamIndex >= 0) ? gRamFiles[slot->RamIndex].Size : slot->Size;
     st->st_mode    = S_IFREG | (slot->Writable ? 0666 : 0444);
+    if (slot->Entry.EfsPath[0]) {
+        FsDirEntry e;
+        char path[260];
+        snprintf(path,sizeof path,"%c:%s",'A'+slot->Entry.Drive,slot->Entry.EfsPath);
+        if (FsFindPath((CHAR8 *)path,&e)) {
+            st->st_mode=S_IFREG|e.permissions;
+            st->st_uid=e.uid;
+            st->st_gid=e.gid;
+        }
+    }
     st->st_size    = (off_t)totalSize;
     st->st_mtime   = (slot->RamIndex >= 0) ? 0 : FatEntryWriteTime(&slot->Entry);
     st->st_blksize = 512;
@@ -871,7 +942,7 @@ int stat(const char *file, struct stat *st) {
         return 0;
     }
     // Root directory ("/", "\\", or "") is always a valid directory
-    if (file[0] == '\0' || strcmp(file, "/") == 0 || strcmp(file, "\\") == 0) {
+    if (file[0] == '\0' || (!FsIsEfs(FsPathDrive(file)) && (!strcmp(file,"/") || !strcmp(file,"\\")))) {
         st->st_dev=FsPathDrive(file);
         st->st_mode    = S_IFDIR | 0755;
         st->st_size    = 0;
@@ -889,6 +960,11 @@ int stat(const char *file, struct stat *st) {
     st->st_dev = entry.Drive;
     st->st_mode = entry.IsDirectory ? (S_IFDIR | 0755) :
                   (S_IFREG | ((entry.Attributes & 0x01) ? 0444 : 0666));
+    if (FsIsEfs(entry.Drive)) {
+        st->st_mode=(entry.IsDirectory ? S_IFDIR : S_IFREG)|entry.permissions;
+        st->st_uid=entry.uid;
+        st->st_gid=entry.gid;
+    }
     st->st_size    = entry.IsDirectory ? 0 : (off_t)entry.FileSize;
     st->st_mtime   = FsIsEfs(entry.Drive) ? (time_t)entry.EfsModified : FatEntryWriteTime(&entry);
     st->st_blksize = 512;
@@ -1033,7 +1109,7 @@ int _execve(const char *name, char *const *argv, char *const *env) {
 // ==========================================
 // 3. Underscore Aliases for Newlib
 // ==========================================
-int _open(const char *name, int flags, ...) { return open(name, flags); }
+int _open(const char *name, int flags, ...) { return open(name, flags, 0644); }
 int _close(int file)                        { return close(file); }
 _READ_WRITE_RETURN_TYPE _read(int file, void *ptr, size_t len)        { return read(file, ptr, len); }
 _READ_WRITE_RETURN_TYPE _write(int file, const void *ptr, size_t len) { return write(file, ptr, len); }
@@ -1177,7 +1253,7 @@ int mkdir(const char *path, mode_t mode) {
         errno = EINVAL;
         return -1;
     }
-    if (FsCreatePath((const CHAR8 *)path, TRUE, NULL)) return 0;
+    if (FsCreateMode((const CHAR8 *)path,TRUE,NULL,mode&0755)) return 0;
     errno = ENOSPC;
     return -1;
 }

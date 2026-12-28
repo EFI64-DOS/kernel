@@ -171,12 +171,13 @@ intptr_t FdCall(const OsApi *api, UserFd *table, uintptr_t op, uintptr_t a, uint
             return -1;
         int node=api->Spawn ? DevLookup((const char *)a) : DEV_NONE;
         if (node) {
+            if (UserUid() && node<=TTY_COUNT && node!=TtyCurrent()+1) return fail(EACCES);
             if (node==DEV_MISSING) return fail(ENOENT);
             if (node==DEV_DIR || node==MNT_DIR) return fail(EISDIR);
             if ((b & (O_CREAT|O_EXCL))==(O_CREAT|O_EXCL)) return fail(EEXIST);
             return install(table+fd,-1-node,b,NULL,NULL) ? fail(ENOMEM) : fd;
         }
-        int h = api->Files->Open((char *)a, b, 0666);
+        int h = api->Files->Open((char *)a, b, (int)c);
         if (h < 0)
             return -1;
         if (install(table + fd, h, b, api->Files, NULL)) {

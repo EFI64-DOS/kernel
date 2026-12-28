@@ -134,9 +134,8 @@ void X64ExceptionDispatch(uint64_t vector, uint64_t *frame)
         // Preempt only user frames. The exception stub saved all GPRs,
         // FP state and the IRET frame on this thread's private stack.
         if ((frame[2] & 3) == 3) {
-            static unsigned quantum;
             __asm__ volatile("sti" ::: "memory");
-            if (++quantum >= 3) { quantum = 0; ThreadYield(); }
+            ThreadUserTick();
             UserTimer(frame);
             __asm__ volatile("cli" ::: "memory");
         }
@@ -147,7 +146,7 @@ void X64ExceptionDispatch(uint64_t vector, uint64_t *frame)
     uint64_t cr2 = 0;
     if (vector == 14) __asm__ __volatile__("mov %%cr2, %0" : "=r"(cr2));
     if ((frame[2] & 3) == 3 && (vector != 14 || (frame[0] & 4)))
-        UserFault((unsigned)vector, frame[0], rip, cr2);
+        return UserFault((unsigned)vector, frame[0], rip, cr2);
     show_bsod(vector == 14 ? "Kernel page fault" : "Unhandled x64 processor exception",
               (unsigned)vector, vector == 14 ? cr2 : rip, rva);
     wait_for_key();

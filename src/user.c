@@ -1,4 +1,7 @@
 #include "user.h"
+#include "account.h"
+#include "clock.h"
+#include <fcntl.h>
 #include "installer.h"
 #include <strings.h>
 #include <signal.h>
@@ -24,6 +27,8 @@ enum { OS_WNOHANG=1, OS_WUNTRACED=2 };
 #include <sys/stat.h>
 #include <time.h>
 
+int AccountRequest(unsigned op,OsAccount *a);
+
 #define GATES (USER_BASE + 0x10000)
 #define PARAMS (USER_BASE + 0x20000)
 #define HEAP (USER_BASE + 0x10000000)
@@ -36,6 +41,7 @@ enum { OS_WNOHANG=1, OS_WUNTRACED=2 };
 // PID 1 represents the shell. A zombie retains only its slot.
 typedef struct {
     int pid, parent, exited, status;
+    unsigned uid, gid, euid, egid;
     int tty, pgid, leader, stopped, reportStop;
     uint32_t signals;
     uint64_t start, ticks;
@@ -56,14 +62,15 @@ struct UserProcess {
     uint8_t *image, *permissions, *block;
     size_t size, entry, stack;
     uintptr_t signalEntry;
-    int pending, raw;
+    int pending, raw, secret;
+    unsigned authenticated, targetUid, targetGid;
     int argc, loading, fault, shell, setupClient;
-    void *heap;
     size_t heapSize;
     UserFd files[OS_FD_LIMIT];
     int error;
     unsigned depth;
-    int waiting, truncatedName;
+    int waiting, truncatedName, allocating;
+    size_t failedAllocation;
     ProcCommand command;
 };
 extern UserProcess *activeUser;
@@ -71,6 +78,8 @@ extern int userEnabled;
 extern int UserEnter(int, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 extern _Noreturn void UserLeave(int);
 
+unsigned UserUid(void) { return activeUser ? activeUser->slot->euid : 0; }
+unsigned UserGid(void) { return activeUser ? activeUser->slot->egid : 0; }
 int UserPid(void) { return activeUser ? activeUser->slot->pid : 0; }
 
 unsigned UserRunnable(void) {
@@ -94,6 +103,7 @@ int UserSnapshot(unsigned index, ProcInfo *out) {
     if (!s->pid) return 0;
     UserProcess *p = s->program;
     *out = (ProcInfo){.pid=s->pid, .parent=s->parent, .group=s->pgid,
+        .uid=s->uid,.gid=s->gid,.euid=s->euid,.egid=s->egid,
         .tty=s->tty+1, .foreground=foregroundGroup[s->tty],
         .state=s->exited ? 'Z' : s->stopped ? 'T' : p && p->waiting ? 'S' : 'R',
         .ticks=s->ticks, .start=s->start};
@@ -119,8 +129,6 @@ static int map(UserProcess *p, uintptr_t va, uintptr_t pa, size_t bytes, uint64_
 static void releaseHeap(UserProcess *p) {
     for (size_t off = 0; off < p->heapSize; off += 4096)
         VmmUnmapPage(p->root, HEAP + off);
-    VmmFree(p->heap);
-    p->heap = NULL;
     p->heapSize = 0;
 }
 
@@ -212,17 +220,18 @@ static void queueSignal(ProcessSlot *q,int sig) {
 static int sendSignal(UserProcess *p,int pid,int sig) {
     ProcessSlot *self=p->slot;
     if (sig<0 || sig>=NSIG || pid==INT_MIN) return jobError(p,EINVAL);
-    int sent=0;
+    int sent=0, denied=0;
     for (unsigned i=0;i<sizeof processes/sizeof *processes;i++) {
         ProcessSlot *q=processes+i;
         if (!q->pid || q->exited || q->tty!=self->tty) continue;
         if (pid>0 ? pid!=q->pid : pid==-1 ? q==self :
             q->pgid!=(pid ? -pid : self->pgid)) continue;
+        if (self->euid && self->euid!=q->uid) { denied=1; continue; }
         if (q->leader && q!=self && sig) continue;
         queueSignal(q,sig);
         sent=1;
     }
-    return sent ? 0 : jobError(p,ESRCH);
+    return sent ? 0 : jobError(p,denied ? EPERM : ESRCH);
 }
 
 static int groupCall(UserProcess *p,unsigned op,int id,int group) {
@@ -247,6 +256,63 @@ static int groupCall(UserProcess *p,unsigned op,int id,int group) {
     if (group<=0 || !groupExists(self->tty,group)) return jobError(p,ESRCH);
     foregroundGroup[self->tty]=group;
     return 0;
+}
+
+int UserAllocating(void) {
+    return activeUser && activeUser->allocating;
+}
+
+// Never leave an address space, print, allocate, or schedule from malloc.
+// Let the failing operation unwind its own partially built structures.
+void UserAllocationFailed(size_t requested) {
+    if (UserAllocating() && !activeUser->failedAllocation)
+        activeUser->failedAllocation=requested ? requested : 1;
+}
+
+static int killable(const ProcessSlot *s) {
+    return s->program && !s->leader && !s->exited && s->program->api.Spawn &&
+           !s->program->setupClient && !(s->signals & (1u<<SIGKILL));
+}
+
+#define SYS_COW_FAULT UINTPTR_MAX
+static void outOfMemory(UserProcess *p,uintptr_t op,size_t requested) {
+    ProcessSlot *victim=p->slot;
+    // Charge the requester by default. A bad size must never let a normal
+    // process nominate some other program for termination.
+    if (!killable(victim)) {
+        if (!victim->leader || op!=SYS_FORK) return;
+        // If the shell can no longer fork, reclaim one large native job.
+        // A size/fragmentation failure with ample free memory is just ENOMEM.
+        size_t total,available,largest=0;
+        HeapUsage(&total,&available);
+        if (available>total/8) return;
+        victim=NULL;
+        for (unsigned i=0;i<PROC_SLOTS;i++) {
+            ProcessSlot *s=processes+i;
+            if (!killable(s) || s->program->loading) continue;
+            UserProcess *q=s->program;
+            size_t bytes=q->size+q->stack+q->heapSize;
+            if (bytes>largest) { largest=bytes; victim=s; }
+        }
+        if (!victim) return;
+    }
+    unsigned count=1;
+    queueSignal(victim,SIGKILL);
+    // A failed fork or CoW split may have left many live copies. Follow parent links
+    // before reparenting, without signalling unrelated pipeline members.
+    if ((op==SYS_FORK || op==SYS_COW_FAULT) && victim==p->slot) {
+        for (unsigned i=0;i<PROC_SLOTS;i++) {
+            ProcessSlot *child=processes+i;
+            if (!killable(child)) continue;
+            ProcessSlot *q=child;
+            while (q && q!=victim) q=findPid(q->parent);
+            if (q) { queueSignal(child,SIGKILL); count++; }
+        }
+    }
+    const char *name=victim->program->command.name;
+    FsSerialPrintf("OOM: killed pid=%d name=%s tty=%d count=%u request=%llu\n",
+        victim->pid,name,victim->tty+1,count,(unsigned long long)requested);
+    kprintf("\nOut of memory: killed %s (PID %d, tty%d)\n",name,victim->pid,victim->tty+1);
 }
 
 int UserForeground(void) {
@@ -320,11 +386,18 @@ static int checkVector(UserProcess *p, uintptr_t v) {
     return E2BIG;
 }
 
-// Only the kernel's initial launch receives the console service capability.
-// Neither a matching argv[0], nor a fork or exec inherits it.
+// Start new terminals with Login once the root account is provisioned.
+// Only the initial shell and authenticated root shell image get console services.
+static char *const loginArgs[]={"C:/bin/login.exe",NULL};
 static char *const shellArgs[] = {"C:/bin/sh.exe", NULL};
 int UserStartShell(void) {
     TtyEnable();
+    if (FsLoginRequired()) {
+        for (;;) {
+            int rc=ExecPeProgram(loginArgs[0],loginArgs);
+            if (rc<0) return rc;
+        }
+    }
     return ExecPeProgram(shellArgs[0],shellArgs);
 }
 
@@ -339,6 +412,8 @@ static int listNames(const char *path, char *out, unsigned capacity) {
         return -1;
     }
     if (!dir.IsDirectory) { errno=ENOTDIR; return -1; }
+    int access=FsAccess(path,5,0);
+    if (access) { errno=access; return -1; }
     FsDirEntry *entries=HeapTryAlloc(capacity*sizeof(*entries));
     if (!entries) { errno=ENOMEM; return -1; }
     unsigned count=FsListDir(&dir,entries,capacity);
@@ -379,19 +454,82 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
         p->error = EPERM;
         return -1;
     }
+    ProcessSlot *s=p->slot;
+    int err;
     switch (op) {
+    case SYS_GETUID: return s->uid;
+    case SYS_GETGID: return s->gid;
+    case SYS_GETEUID: return s->euid;
+    case SYS_GETEGID: return s->egid;
+    case SYS_ACCOUNT: {
+        if (a>ACCOUNT_CREATE || !VALID(b,sizeof(OsAccount),1)) break;
+        if (!UserForeground() || !FdIsConsole(p->files,0)) return jobError(p,ENOTTY);
+        p->authenticated=0;
+        OsAccount request=*(OsAccount *)b;
+        err=AccountRequest(a,&request);
+        memset(request.password,0,sizeof request.password);
+        memset(request.replacement,0,sizeof request.replacement);
+        *(OsAccount *)b=request;
+        if (err) return jobError(p,err);
+        if (a<=ACCOUNT_SU) {
+            // One credential transition only, never inherited or exec'd.
+            p->authenticated=1;
+            p->targetUid=request.uid;
+            p->targetGid=request.gid;
+        }
+        return 0;
+    }
+    case SYS_SETUID:
+        if (a>=UINT16_MAX) return jobError(p,EINVAL);
+        if (s->euid && a!=s->uid && !(p->authenticated && a==p->targetUid &&
+            s->gid==p->targetGid)) return jobError(p,EPERM);
+        p->authenticated=0;
+        s->uid=s->euid=a;
+        return 0;
+    case SYS_SETGID:
+        if (a>=UINT16_MAX) return jobError(p,EINVAL);
+        if (s->euid && a!=s->gid && !(p->authenticated && a==p->targetGid)) return jobError(p,EPERM);
+        s->gid=s->egid=a;
+        return 0;
+    case SYS_CHMOD: case SYS_CHOWN:
+        if (!stringOk(p,a,256)) break;
+        if (ProcPath((char *)a,NULL) || DevLookup((char *)a)) return jobError(p,EROFS);
+        if (op==SYS_CHOWN && (b>UINT16_MAX || c>UINT16_MAX)) return jobError(p,EINVAL);
+        err=op==SYS_CHMOD ? FsSetOwnerMode((char *)a,-1,-1,b&0777) :
+            FsSetOwnerMode((char *)a,b==UINT16_MAX ? -1 : (int)b,c==UINT16_MAX ? -1 : (int)c,-1);
+        return err ? jobError(p,err) : 0;
+    case SYS_TTY_SECRET:
+        if (a && (!UserForeground() || !FdIsConsole(p->files,0))) return jobError(p,ENOTTY);
+        if (!a && !p->secret) return 0;
+        p->secret=!!a;
+        KbdSecret(p->secret);
+        return 0;
+    case SYS_REBOOT:
+        if (s->uid) return jobError(p,EPERM);
+        if (!FsFlushWrites()) return jobError(p,EIO);
+        __asm__ volatile("outb %0,$0x64"::"a"((unsigned char)0xfe));
+        return jobError(p,EIO);
+    case SYS_CLOCK_SET: {
+        if (s->uid) return jobError(p,EPERM);
+        if (!VALID(b,sizeof(struct timespec),0)) break;
+        struct timespec t=*(struct timespec *)b;
+        if (a!=CLOCK_REALTIME || t.tv_nsec<0 || t.tv_nsec>=1000000000 ||
+            (uint64_t)t.tv_sec>(UINT64_MAX-t.tv_nsec)/1000000000) return jobError(p,EINVAL);
+        ClockSetRealtime((uint64_t)t.tv_sec*1000000000+t.tv_nsec);
+        return 0;
+    }
     case SYS_READLINE:
         if (c<2 || c>4096 || !VALID(b,c,1)) break;
         return FdCall(api,p->files,op,a,b,c);
     case SYS_ADD_FEATURES:
-        if (!p->setupClient || !UserForeground() || InstallerActive || FsSystemDisk() < 0 || !FsIsEfs(2)) {
+        if (UserUid() || !p->setupClient || !UserForeground() || InstallerActive || FsSystemDisk() < 0 || !FsIsEfs(2)) {
             p->error = EPERM;
             return -1;
         }
         RunSetup();
         return 0;
     case SYS_SHELL_COMMAND: {
-        if (!p->shell) { p->error=EPERM; return -1; }
+        if (UserUid() || !p->shell) { p->error=EPERM; return -1; }
         if (!stringOk(p,a,BOOT_LINE_SIZE)) break;
         char line[BOOT_LINE_SIZE];
         strcpy(line,(const char *)a);
@@ -401,6 +539,10 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
         if (c && c<=1024 && stringOk(p,a,256) && VALID(b,c*256,1))
             return listNames((const char *)a,(char *)b,c);
         break;
+    case SYS_KLOG_CLEAR:
+        if (p->slot->uid) return jobError(p,EPERM);
+        KlogClear();
+        return 0;
     case SYS_VOLUME: {
         if (a<2 || a>=26 || a>=FsDriveCount()) return jobError(p,ENODEV);
         if (!VALID(b,sizeof(OsVolumeSpace),1)) break;
@@ -414,7 +556,11 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
         if (c==256 && VALID(b,c,1)) return getcwd((char *)b,c) ? 0 : -1;
         break;
     case SYS_CHDIR:
-        if (stringOk(p,a,256)) return chdir((const char *)a);
+        if (stringOk(p,a,256)) {
+            if (!DevLookup((char *)a) && !ProcPath((char *)a,NULL) &&
+                (err=FsAccess((char *)a,1,0))) return jobError(p,err);
+            return chdir((const char *)a);
+        }
         break;
     case SYS_EXIT:
         UserLeave((int)a);
@@ -428,19 +574,18 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
     }
     case SYS_ALLOC:
         // Newlib requests one contiguous arena per process.
-        if (p->heap || !a || a > (32u << 20))
+        if (p->heapSize || !a || a > (32u << 20))
             return 0;
-        p->heap = VmmAllocate(a);
-        if (!p->heap)
-            return 0;
-        p->heapSize = a;
-        if (!map(p, HEAP, (uintptr_t)p->heap, a, RW)) {
-            releaseHeap(p);
-            return 0;
+        for (size_t i=0;i<a;i+=4096) {
+            if (!VmmPrivate(p->root,HEAP+i,NULL,RW)) {
+                releaseHeap(p);
+                return 0;
+            }
+            p->heapSize=i+4096;
         }
         return HEAP;
     case SYS_FREE:
-        if (a != HEAP || !p->heap)
+        if (a != HEAP || !p->heapSize)
             break;
         releaseHeap(p);
         return 0;
@@ -482,6 +627,12 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
         return PARAMS + offsetof(Params, env);
     case SYS_OPEN:
         if (!stringOk(p, a, 512)) break;
+        if (api->Spawn && !DevLookup((char *)a) && !ProcPath((char *)a,NULL)) {
+            unsigned need=(b&O_ACCMODE)==O_WRONLY ? 0 : 4;
+            if ((b&O_ACCMODE)!=O_RDONLY || (b&O_TRUNC)) need|=2;
+            err=FsAccess((char *)a,need,(b&O_CREAT) ? ACCESS_CREATE : 0);
+            if (err) return jobError(p,err);
+        }
         return FdCall(api, p->files, op, a, b, c);
     case SYS_PIPE:
         if (!VALID(a, sizeof(int)*2, 1)) break;
@@ -501,18 +652,21 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
     case SYS_FCNTL:
         return FdCall(api, p->files, op, a, b, c);
     case SYS_STAT:
-        if (stringOk(p, a, 512) && VALID(b, sizeof(struct stat), 1))
+        if (stringOk(p, a, 512) && VALID(b, sizeof(struct stat), 1)) {
+            if (api->Spawn && !DevLookup((char *)a) && !ProcPath((char *)a,NULL) &&
+                (err=FsAccess((char *)a,0,0))) return jobError(p,err);
             return f->Stat((char *)a, (void *)b);
+        }
         break;
     case SYS_KILL_NAMED: {
-        // A named request may span terminals on this single-user system.
+        // A named request may span terminals for the same user or root.
         // Recheck the loaded image name and protect terminal leaders.
         if (!stringOk(p,c,64)) break;
         ProcessSlot *q=findPid((int)a);
         if (!q || !q->program || q->program->truncatedName ||
             strcasecmp(q->program->command.name,(char *)c))
             return jobError(p,ESRCH);
-        if (q->leader || q==p->slot) return jobError(p,EPERM);
+        if ((UserUid() && UserUid()!=q->uid) || q->leader || q==p->slot) return jobError(p,EPERM);
         if (b>=NSIG) return jobError(p,EINVAL);
         queueSignal(q,(int)b);
         if (q->stopped && (b==SIGTERM || b==SIGHUP)) queueSignal(q,SIGCONT);
@@ -560,6 +714,9 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
         FsDirEntry entry;
         if (!*(char *)a || !FsResolvePath((char *)a,path) ||
             !FsFindPath((CHAR8 *)path,&entry)) { p->error=ENOENT; return -1; }
+        err=op==SYS_TOUCH ? FsAccess(path,2,0) : FsAccess(path,0,ACCESS_PARENT);
+        if (!err && op==SYS_RENAME) err=FsAccess((char *)b,0,ACCESS_PARENT);
+        if (err) return jobError(p,err);
         if (FsIsCdPath(path)) { p->error=EROFS; return -1; }
         if (op == SYS_TOUCH) {
             if (FsTouch(&entry)) return 0;
@@ -593,8 +750,10 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
         return rmdir(path);
     }
     case SYS_MKDIR:
-        if (stringOk(p, a, 512))
-            return f->Mkdir((char *)a, b);
+        if (stringOk(p, a, 512)) {
+            if (api->Spawn && (err=FsAccess((char *)a,0,ACCESS_PARENT))) return jobError(p,err);
+            return f->Mkdir((char *)a,b);
+        }
         break;
     case SYS_TIME:
     case SYS_RES:
@@ -622,8 +781,23 @@ intptr_t syscall_dispatch(uintptr_t op, uintptr_t a, uintptr_t b, uintptr_t c) {
     p->error = 0;
     p->waiting = op==SYS_SLEEP || op==SYS_WAITPID || op==SYS_READLINE ||
                  op==SYS_READ || op==SYS_WRITE || op==SYS_SPAWN;
+    // Kernel services (including Setup) have their own lifetime and may
+    // run synchronously under a shell. Only account native resource calls.
+    p->allocating = op==SYS_ALLOC || op==SYS_FORK || op==SYS_EXECVE ||
+                    op==SYS_SPAWN || op==SYS_OPEN || op==SYS_WRITE ||
+                    op==SYS_PRINT || op==SYS_PIPE || op==SYS_LIST_NAMES ||
+                    op==SYS_RENAME || op==SYS_MKDIR || op==SYS_CLOSE ||
+                    op==SYS_DUP2 || op==SYS_SYNC || op==SYS_ACCOUNT;
     intptr_t result = dispatch(p, op, a, b, c);
+    p->allocating = 0;
     p->waiting = 0;
+    size_t failed=p->failedAllocation;
+    p->failedAllocation=0;
+    if (failed && (result<0 || (op==SYS_ALLOC && !result))) {
+        p->error=ENOMEM;
+        outOfMemory(p,op,failed);
+        resumePoint(p);
+    }
     if (result < 0 && !p->error)
         p->error = p->api.LastError();
     return result;
@@ -663,7 +837,9 @@ int UserInterrupted(void) {
 
 void UserTimer(uint64_t *frame) {
     UserProcess *p = activeUser;
-    if (!p || p->pending || !UserInterrupted()) return;
+    if (!p) return;
+    if (p->pending) { resumePoint(p); return; }
+    if (!UserInterrupted()) return;
     uintptr_t sp = frame[4] - sizeof(uint64_t);
     if (!VmmUserRange(p->root,sp,sizeof(uint64_t),1)) {
         UserFault(14, 6, frame[1], sp);
@@ -676,6 +852,17 @@ void UserTimer(uint64_t *frame) {
 }
 
 void UserFault(unsigned vector, uint64_t error, uint64_t rip, uint64_t address) {
+    if (activeUser && vector==14 && (error&15)==7) {
+        activeUser->allocating=1;
+        int rc=VmmCow(activeUser->root,address);
+        activeUser->allocating=0;
+        if (rc==1) return;
+        if (rc<0) {
+            outOfMemory(activeUser,SYS_COW_FAULT,4096);
+            activeUser->fault=SIGKILL;
+            UserLeave(128+SIGKILL);
+        }
+    }
     if (!activeUser)
         return;
     // This target's Newlib formats %p as a 32-bit long.
@@ -753,6 +940,12 @@ static ProcessSlot *newSlot(int parent) {
         ProcessSlot *owner=findPid(parent);
         processes[i] = (ProcessSlot){.pid=lastPid,.parent=parent,.tty=TtyCurrent(),
             .pgid=owner ? owner->pgid : lastPid};
+        if (owner) {
+            processes[i].uid=owner->uid;
+            processes[i].gid=owner->gid;
+            processes[i].euid=owner->euid;
+            processes[i].egid=owner->egid;
+        }
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC,&now);
         processes[i].start=(uint64_t)now.tv_sec*PROC_HZ + now.tv_nsec/(1000000000/PROC_HZ);
@@ -763,35 +956,46 @@ static ProcessSlot *newSlot(int parent) {
 
 static void discard(UserProcess *p) {
     if (!p) return;
-    FdCloseAll(p->files, 0);
     VmmDestroy(p->root);
-    VmmFree(p->heap);
     VmmFree(p->block);
     VmmFree(p->image);
     free(p->permissions);
+    // Closing a dirty file may need temporary filesystem buffers.
+    FdCloseAll(p->files, 0);
     free(p);
 }
 
 static int prepare(UserProcess *p, char *const argv[], char *const env[]) {
     p->root = VmmCloneKernelMappings();
     if (!p->root) return -3;
-    p->block = VmmAllocate(KSTACK + p->stack + ARG_SPACE + 4096);
+    p->block = VmmAllocate(KSTACK);
     if (!p->block) return -3;
-    uintptr_t rsp0 = (uintptr_t)p->block + KSTACK;
-    Params *params = (void *)(rsp0 + p->stack);
-    unsigned char *code = (unsigned char *)params + ARG_SPACE;
-    if (!map(p, TOP - p->stack, rsp0, p->stack, RW) ||
-        !map(p, PARAMS, (uintptr_t)params, ARG_SPACE, RW) ||
-        !map(p, GATES, (uintptr_t)code, 4096, VM_USER)) return -3;
+    Params *params=VmmAllocate(ARG_SPACE+4096);
+    if (!params) return -3;
+    unsigned char *code=(unsigned char *)params+ARG_SPACE;
+    p->argc=setup(p,params,code,argv,env);
+    int ok=VmmPrivate(p->root,GATES,code,VM_USER);
+    for (size_t i=0;ok && i<ARG_SPACE;i+=4096)
+        ok=VmmPrivate(p->root,PARAMS+i,(char *)params+i,RW);
+    // Reuse the gate scratch page for the initial stack return address.
+    memset(code,0,4096);
+    *(uint64_t *)(code+4096-40)=GATES;
+    if (ok) ok=VmmPrivate(p->root,TOP-4096,code,RW);
+    VmmFree(params);
+    if (p->argc<0) return p->argc==-4 ? -4 : -3;
+    if (!ok) return -3;
+    for (size_t i=8192;i<=p->stack;i+=4096)
+        if (!VmmPrivate(p->root,TOP-i,NULL,RW)) return -3;
     for (size_t i = 0; i < p->size; i += 4096) {
         char perm = p->permissions[i / 4096];
         if (!perm) continue;
         uint64_t flags = perm == 'X' ? VM_USER : perm == 'W' ? RW : VM_USER | VM_NX;
-        if (!VmmMapPage(p->root, USER_IMAGE+i, (uintptr_t)p->image+i, flags)) return -3;
+        if (!VmmPrivate(p->root, USER_IMAGE+i, p->image+i, flags)) return -3;
     }
-    p->argc = setup(p, params, code, argv, env);
-    if (p->argc < 0) return p->argc == -4 ? -4 : -3;
-    *(uint64_t *)(rsp0 + p->stack - 40) = GATES;
+    VmmFree(p->image);
+    p->image=NULL;
+    free(p->permissions);
+    p->permissions=NULL;
     return 0;
 }
 
@@ -801,6 +1005,7 @@ static int run(UserProcess *p) {
         slot->program = p;
         ThreadSpace old = ThreadBind((ThreadSpace){p->root, (uintptr_t)p->block + KSTACK, p});
         int rc = UserEnter(p->argc, PARAMS + offsetof(Params, argv), PARAMS, TOP - 40, USER_IMAGE + p->entry);
+        if (p->secret) KbdSecret(0);
         ThreadBind(old);
         slot->program = NULL;
         if (p->replacement) {
@@ -850,25 +1055,17 @@ static int forkProcess(UserProcess *p) {
     child->truncatedName = p->truncatedName;
     child->signalEntry = p->signalEntry;
     child->raw = p->raw;
-    child->image = VmmAllocate(p->size);
-    size_t pages = PAGE_ROUND(p->size) / 4096;
-    child->permissions = HeapTryAlloc(pages);
-    if (!child->image || !child->permissions) goto nomem;
-    memcpy(child->image, p->image, PAGE_ROUND(p->size));
-    memcpy(child->permissions, p->permissions, pages);
-    if (prepare(child, NULL, NULL)) goto nomem;
+    child->block=VmmAllocate(KSTACK);
+    if (!child->block) goto nomem;
+    child->root=VmmFork(p->root);
+    if (!child->root) goto nomem;
+    child->heapSize=p->heapSize;
     // Copy only the saved user context from the supervisor stack, never
     // kernel continuations, shadow space or the parent's C call frames.
     enum { FRAME = 512 + 8*8 + 2*8 };
     memcpy(child->block + KSTACK - FRAME, p->block + KSTACK - FRAME,
-           FRAME + p->stack + ARG_SPACE);
-    child->argc = -1; // UserEnter resumes SYS_FORK with RAX=0
-    if (p->heap) {
-        child->heap = VmmAllocate(p->heapSize);
-        child->heapSize = p->heapSize;
-        if (!child->heap || !map(child, HEAP, (uintptr_t)child->heap, p->heapSize, RW)) goto nomem;
-        memcpy(child->heap, p->heap, PAGE_ROUND(p->heapSize));
-    }
+           FRAME);
+    child->argc = -1;
     FdCopy(child->files, p->files);
     child->slot = newSlot(p->slot->pid);
     if (!child->slot || ThreadCreate(childMain, child, KSTACK) < 0) {
@@ -904,6 +1101,8 @@ int UserRun(void *image, size_t size, uint8_t *permissions, size_t entry, size_t
     char resolved[256];
     p->setupClient = path && FsResolvePath(path, resolved) &&
                      !strcasecmp(resolved, "C:/usr/bin/SETUP.EXE");
+    if (replacing && !UserUid() && path && FsResolvePath(path,resolved) &&
+        !strcasecmp(resolved,"C:/bin/sh.exe")) p->shell=1;
     int rc = prepare(p, argv, replacing ? caller->execEnv : NULL);
     if (rc) {
         discard(p);
@@ -945,7 +1144,7 @@ int UserRun(void *image, size_t size, uint8_t *permissions, size_t entry, size_t
         return -3;
     }
     p->slot = slot;
-    slot->leader=p->shell;
+    slot->leader=p->shell || (!caller && argv==loginArgs);
     int tty=slot->tty;
     int previous=foregroundGroup[tty];
     if (!caller) foregroundGroup[tty]=slot->pgid;

@@ -1,4 +1,5 @@
 #include "heap.h"
+#include "fs.h"
 #include "user.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -105,6 +106,8 @@ int ExecPeProgram(const char *path, char *const argv[]) {
         return -1;
     }
 
+    int err=FsAccess(path,1,0);
+    if (err) { errno=err; return -1; }
     FILE *f = fopen(path, "rb");
     if (!f) {
         return -1;

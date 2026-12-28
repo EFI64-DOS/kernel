@@ -440,7 +440,7 @@ BOOLEAN DiskIdentify(unsigned disk, UINT32 *sectors, char model[41], char serial
     return TRUE;
 }
 
-BOOLEAN DiskReadSectors(unsigned disk, UINT64 Lba, UINT32 SectorCount, VOID *Buffer) {
+static BOOLEAN ReadPhysical(unsigned disk, UINT64 Lba, UINT32 SectorCount, VOID *Buffer) {
     if (disk >= DiskCount() || !Buffer || !SectorCount) return FALSE;
     if (disk < ideCount) {
         ideIndex = ideDevices[disk];
@@ -448,6 +448,71 @@ BOOLEAN DiskReadSectors(unsigned disk, UINT64 Lba, UINT32 SectorCount, VOID *Buf
     }
     ahciIndex = disk - ideCount;
     return AhciReadSectors(Lba, SectorCount, Buffer, FALSE);
+}
+
+// Disk transfers are synchronous on this uniprocessor. No controller path
+// yields or runs from IRQ context. Never cache data from a failed transfer.
+enum { CACHE_LINES=256, SECTORS=8 };
+typedef struct {
+    UINT64 block, stamp;
+    unsigned disk, valid;
+    UINT8 data[4096];
+} CacheLine;
+static CacheLine cache[CACHE_LINES];
+static UINT64 hits, misses, sequence;
+
+void DiskCacheStats(UINT64 *h,UINT64 *m) {
+    *h=hits;
+    *m=misses;
+}
+
+void DiskInvalidate(unsigned disk, UINT64 lba, UINT32 count) {
+    if (!count) return;
+    UINT64 first=lba/SECTORS, last=(lba+count-1)/SECTORS;
+    for (unsigned i=0;i<CACHE_LINES;i++) {
+        CacheLine *line=cache+i;
+        if (line->disk==disk && line->block>=first && line->block<=last)
+            line->valid=0;
+    }
+}
+
+static CacheLine *lookup(unsigned disk,UINT64 block) {
+    CacheLine *oldest=cache;
+    for (unsigned i=0;i<CACHE_LINES;i++) {
+        CacheLine *line=cache+i;
+        if (line->valid && line->block==block && line->disk==disk) return line;
+        if (!line->valid || (oldest->valid && line->stamp<oldest->stamp)) oldest=line;
+    }
+    oldest->disk=disk;
+    oldest->block=block;
+    oldest->valid=0;
+    return oldest;
+}
+
+BOOLEAN DiskReadSectors(unsigned disk,UINT64 lba,UINT32 count,VOID *buffer) {
+    if (disk>=DiskCount() || !buffer || !count || lba>UINT64_MAX-count) return FALSE;
+    UINT8 *out=buffer;
+    while (count) {
+        unsigned offset=lba%SECTORS, n=SECTORS-offset;
+        if (n>count) n=count;
+        unsigned mask=((1u<<n)-1)<<offset;
+        CacheLine *line=lookup(disk,lba/SECTORS);
+        UINT8 *data=line->data+512*offset;
+        if ((line->valid&mask)==mask) ++hits;
+        else {
+            ++misses;
+            // Partial fills avoid reading beyond the end of a device.
+            line->valid&=~mask;
+            if (!ReadPhysical(disk,lba,n,data)) return FALSE;
+            line->valid|=mask;
+        }
+        line->stamp=++sequence;
+        memcpy(out,data,n*512);
+        lba+=n;
+        count-=n;
+        out+=n*512;
+    }
+    return TRUE;
 }
 
 static BOOLEAN IdeWriteSectors(UINT64 lba, UINT32 count, const void *buffer) {
@@ -557,6 +622,8 @@ BOOLEAN DiskFlush(unsigned disk) {
 }
 
 BOOLEAN DiskWriteSectors(unsigned disk, UINT64 Lba, UINT32 SectorCount, const VOID *Buffer) {
+    // Write through. Even a failed command may have changed some sectors.
+    DiskInvalidate(disk,Lba,SectorCount);
     if (disk >= DiskCount() || !Buffer || !SectorCount) return FALSE;
     if (disk < ideCount) {
         ideIndex = ideDevices[disk];

@@ -47,13 +47,14 @@ static const UINT8 specialKeys[256] = {
 static KbdStream *streams[TTY_COUNT];
 #define activeStream streams[TtyVisible()]
 static BOOLEAN held[256];
+static int secret[TTY_COUNT];
 static UINT8 pauseIndex;
 
 static void KeyTransition(UINT8 key, BOOLEAN down) {
     if (!key || held[key] == down) return; // suppress typematic repeats
     held[key] = down;
     KbdStream *stream = activeStream;
-    if (!stream || stream->overflow) return;
+    if (secret[TtyVisible()] || !stream || stream->overflow) return;
     UINT8 next = stream->tail + 1;
     if (next == stream->head) {
         // Preserve the physical state even when the consumer falls behind.
@@ -330,7 +331,17 @@ KbdStream *KbdSwitchStream(KbdStream *next) {
     return previous;
 }
 
+// Keep password keystrokes out of the separate game input queue.
+void KbdSecret(int enabled) {
+    UINT64 flags=InputLock();
+    unsigned tty=TtyCurrent();
+    secret[tty]=enabled;
+    if (streams[tty]) streams[tty]->overflow=TRUE;
+    InputUnlock(flags);
+}
+
 int KbdPollEvent(KbdEvent *event) {
+    if (secret[TtyCurrent()]) return 0;
     if (TtyCurrent()!=TtyVisible() || !UserForeground()) return 0;
     UINT64 flags = BeginRead();
     KbdStream *stream = activeStream;

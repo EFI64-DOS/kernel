@@ -5,3 +5,4 @@
 void ClockInit(void);
 void ClockSetRealtime(uint64_t unix_ns);
 int ClockHasTimeSample(void);
+unsigned ClockUptimeMs(void);

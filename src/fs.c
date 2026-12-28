@@ -1,8 +1,13 @@
+#include "proc.h"
+#include "user.h"
+#include <errno.h>
+#include <strings.h>
 #include "disk_controller.h"
 #include "gpt.h"
 #include <zlib.h>
 #include "iso9660.h"
 #include "fs.h"
+#include "heap.h"
 #include "efs.h"
 #include "thread.h"
 #include <string.h>
@@ -306,40 +311,13 @@ static BOOLEAN WithinVolume(UINT64 lba, UINT32 count) {
     return lba - volume->PartStartLba <= volume->VolumeSectors - count;
 }
 
-// Single-sector reads dominate FAT walks, directory lookups and BIOS
-// geometry queries. Keep pending writes authoritative and invalidate cache
-// lines before any write, including a write which may partially fail.
-typedef struct {
-    UINT64 lba;
-    unsigned disk;
-    BOOLEAN valid;
-    UINT8 data[512];
-} SectorLine;
-
-static SectorLine sectorCache[1024];
-
-static SectorLine *CacheLine(UINT64 lba) {
-    return &sectorCache[lba % 1024];
-}
-
 static void InvalidateRange(UINT64 lba, UINT32 count) {
-    for (UINT32 i = 0; i < count; ++i) {
-        SectorLine *line = CacheLine(lba + i);
-        if (line->lba == lba + i && line->disk == volume->disk) line->valid = FALSE;
-    }
+    DiskInvalidate(volume->disk,lba,count);
 }
 
 static BOOLEAN ReadSectorsCached(UINT64 lba, UINT32 count, VOID *buffer) {
     if (!buffer || !WithinVolume(lba, count)) return FALSE;
     LockWriteBuffer();
-    if (count == 1) {
-        SectorLine *line = CacheLine(lba);
-        if (line->valid && line->disk == volume->disk && line->lba == lba) {
-            memcpy(buffer, line->data, 512);
-            UnlockWriteBuffer();
-            return TRUE;
-        }
-    }
     UINT8 *out = (UINT8 *)buffer;
     UINT32 i = 0;
     while (i < count) {
@@ -353,13 +331,6 @@ static BOOLEAN ReadSectorsCached(UINT64 lba, UINT32 count, VOID *buffer) {
             if (!ReadDisk(volume->disk, lba + i, run, out + (size_t)i * 512)) {
                 UnlockWriteBuffer();
                 return FALSE;
-            }
-            if (count == 1) {
-                SectorLine *line = CacheLine(lba);
-                line->disk = volume->disk;
-                line->lba = lba;
-                memcpy(line->data, buffer, 512);
-                line->valid = TRUE;
             }
             i += run;
         }
@@ -454,7 +425,7 @@ static BOOLEAN WriteMountedSectors(UINT64 lba, UINT32 count, const VOID *buffer)
             if (n != size && !ReadSectorsCached(volume->PartStartLba + first, size, data)) return FALSE;
             memcpy(data + 512 * off, in, n * 512);
             if (volume->pages) {
-                volume->pages[page] = malloc(size * 512);
+                volume->pages[page] = HeapTryAlloc(size * 512);
                 if (!volume->pages[page]) return FALSE;
                 memcpy(volume->pages[page], data, size * 512);
             } else if (!SaveChangePage(page, size, data)) return FALSE;
@@ -514,6 +485,7 @@ void FsSerialPrintf(const char *format, ...) {
     int length = vsnprintf((char *)text, sizeof(text), format, args);
     va_end(args);
     if (length < 0) return;
+    KlogWrite((const char *)text);
     if ((size_t)length >= sizeof(text)) length = sizeof(text) - 1;
     for (int i = 0; i < length; i++) {
         if (text[i] == '\n') SerialPutChar('\r');
@@ -1031,7 +1003,7 @@ static BOOLEAN MountSystem(BOOLEAN cd, UINT32 id) {
 }
 
 BOOLEAN FsMount(BOOLEAN cdBoot, UINT32 volumeId) {
-    memset(sectorCache, 0, sizeof(sectorCache));
+    for (unsigned i=0;i<DiskCount();i++) DiskInvalidate(i,0,UINT32_MAX);
     gReadSectors = ReadMountedSectors;
     gWriteSectors = WriteSectorsBuffered;
     if (!MountSystem(cdBoot, volumeId) && (cdBoot || volumeId)) {
@@ -1389,6 +1361,14 @@ static BOOLEAN EfsEntry(const char *path, FsDirEntry *out) {
     out->Attributes = out->IsDirectory ? 0x10 : 0x20;
     if (volume->disk == CD_DISK) out->Attributes |= 1;
     out->FileSize = out->IsDirectory ? 0 : (UINT32)inode.size_bytes;
+    out->uid=inode.uid;
+    out->gid=inode.gid;
+    out->flags=inode.flags;
+    const char *dot=strrchr(path,'.');
+    // Before EFS_PERMISSIONS, zero reserved fields meant a DOS image.
+    out->permissions=inode.flags&EFS_PERMISSIONS ? inode.permissions :
+        !strcasecmp(path,"/tmp") ? 0777 : !strcasecmp(path,"/etc/passwd") ? 0600 :
+        out->IsDirectory || (dot && !strcasecmp(dot,".exe")) ? 0755 : 0644;
     out->EfsModified = inode.modified_ts;
     strcpy(out->EfsPath, path);
     const char *leaf = strrchr(path, '/');
@@ -1791,6 +1771,10 @@ static void SetFatWriteTime(FatDirItem *item) {
 }
 
 BOOLEAN FsCreatePath(const CHAR8 *Path, BOOLEAN IsDirectory, FsDirEntry *OutEntry) {
+    return FsCreateMode(Path,IsDirectory,OutEntry,IsDirectory ? 0755 : 0644);
+}
+
+BOOLEAN FsCreateMode(const CHAR8 *Path, BOOLEAN IsDirectory, FsDirEntry *OutEntry,unsigned mode) {
     if (FsIsCdPath((const char *)Path)) return FALSE;
     if (!gWriteSectors || !gReadSectors || !Path) return FALSE;
 
@@ -1803,7 +1787,7 @@ BOOLEAN FsCreatePath(const CHAR8 *Path, BOOLEAN IsDirectory, FsDirEntry *OutEntr
     char resolved[256];
     if (!FsResolvePath((const char *)Path, resolved) || !SelectVolume(resolved[0]-'A')) return FALSE;
     if (volume->efs) {
-        if (efs_create(volume->efs, resolved+2, IsDirectory ? EFS_DIR : EFS_FILE)) return FALSE;
+        if (efs_create_as(volume->efs,resolved+2,IsDirectory ? EFS_DIR : EFS_FILE,UserUid(),UserGid(),mode&0777)) return FALSE;
         return !OutEntry || EfsEntry(resolved+2, OutEntry);
     }
     UINT32 parentCluster = 0;
@@ -1905,7 +1889,7 @@ BOOLEAN FsWriteFile(FsDirEntry *Entry, const VOID *Buffer, UINT32 Size) {
 
     UINT32 needed = (Size - 1) / clusterBytes + 1;
     if ((UINT64)needed * sizeof(UINT32) > SIZE_MAX) return FALSE;
-    UINT32 *clusters = (UINT32 *)malloc((size_t)needed * sizeof(UINT32));
+    UINT32 *clusters = (UINT32 *)HeapTryAlloc((size_t)needed * sizeof(UINT32));
     if (!clusters) return FALSE;
 
     // Keep the first cluster stable across resizes. vvfat identifies a
@@ -2091,7 +2075,7 @@ BOOLEAN FsRenamePath(const CHAR8 *OldPath, const CHAR8 *NewPath) {
         memcpy(&savedItem, gSectorBuf + oldEntry.DirEntryOffset, sizeof(savedItem));
 
         UINT32 size = oldEntry.FileSize;
-        UINT8 *contents = (UINT8 *)malloc(size ? size : 1);
+        UINT8 *contents = (UINT8 *)HeapTryAlloc(size ? size : 1);
         if (!contents) return FALSE;
         UINT32 sourceBytes = size ? FsReadFile(&oldEntry, contents, size) : 0;
         if (size && sourceBytes != size) {
@@ -2172,4 +2156,78 @@ BOOLEAN FsRenamePath(const CHAR8 *OldPath, const CHAR8 *NewPath) {
     if (!gReadSectors(oldEntry.DirEntryLba, 1, gSectorBuf)) return FALSE;
     gSectorBuf[oldEntry.DirEntryOffset] = 0xE5;
     return gWriteSectors(oldEntry.DirEntryLba, 1, gSectorBuf);
+}
+
+// All native path checks use the same canonical drive path as the backend.
+// Test search permission on every directory, including the volume root.
+static int allowed(const FsDirEntry *entry,unsigned need) {
+    if ((need&2) && (entry->flags&EFS_IMMUTABLE)) return EPERM;
+    if (!UserUid()) return 0;
+    unsigned shift=UserUid()==entry->uid ? 6 : UserGid()==entry->gid ? 3 : 0;
+    return ((entry->permissions>>shift)&need)==need ? 0 : EACCES;
+}
+
+int FsAccess(const char *path,unsigned need,unsigned options) {
+    char full[256];
+    if (!FsResolvePath(path,full)) return ENOENT;
+    if (!FsIsEfs(full[0]-'A'))
+        return UserUid() && ((need&2) || options) ? EACCES : 0;
+    if (!SelectVolume(full[0]-'A')) return ENOENT;
+    FsDirEntry dir,entry;
+    if (!EfsEntry("/",&dir)) return EIO;
+    if (!full[3]) return options&ACCESS_PARENT ? EPERM : allowed(&dir,need);
+    char *part=full+3;
+    for (;;) {
+        int rc=allowed(&dir,1);
+        if (rc) return rc;
+        char *end=strchr(part,'/');
+        if (end) *end=0;
+        int found=EfsEntry(full+2,&entry);
+        if (!end) {
+            if ((options&ACCESS_PARENT) || (!found && (options&ACCESS_CREATE))) {
+                if (found && (entry.flags&EFS_IMMUTABLE)) return EPERM;
+                return allowed(&dir,3);
+            }
+            return found ? allowed(&entry,need) : ENOENT;
+        }
+        if (!found) return ENOENT;
+        if (!entry.IsDirectory) return ENOTDIR;
+        dir=entry;
+        *end='/';
+        part=end+1;
+    }
+}
+
+int FsSetOwnerMode(const char *path,int owner,int group,int mode) {
+    int rc=FsAccess(path,0,0);
+    if (rc) return rc;
+    FsDirEntry e;
+    if (!FsFindPath((CHAR8 *)path,&e)) return ENOENT;
+    if (!FsIsEfs(e.Drive)) return ENOTSUP;
+    if (UserUid() && (mode<0 || UserUid()!=e.uid)) return EPERM;
+    if (e.flags&EFS_IMMUTABLE) return EPERM;
+    if (owner<0) owner=e.uid;
+    if (group<0) group=e.gid;
+    if (mode<0) mode=e.permissions;
+    return efs_setattr(volume->efs,e.EfsPath,owner,group,mode) ? EIO : 0;
+}
+
+// A read error must never turn an authenticated console into a root shell.
+int FsLoginRequired(void) {
+    EfsInode db;
+    return volumes[0].efs && efs_stat(volumes[0].efs,"/etc/passwd",&db)!=EFS_NOTFOUND;
+}
+
+// The account service writes only these fixed, protected EFS paths.
+int FsPublishAccounts(const char *data,size_t len) {
+    Efs *fs=volumes[0].efs;
+    const char *tmp="/etc/passwd.new";
+    int rc=efs_remove(fs,tmp);
+    if (rc && rc!=EFS_NOTFOUND) return EIO;
+    if (efs_create_as(fs,tmp,EFS_FILE,0,0,0600)) return EIO;
+    if (efs_write(fs,tmp,0,data,len) || efs_rename(fs,tmp,"/etc/passwd")) {
+        efs_remove(fs,tmp);
+        return EIO;
+    }
+    return 0;
 }

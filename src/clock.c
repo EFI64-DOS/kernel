@@ -185,3 +185,10 @@ int usleep(useconds_t usec) {
 const OsClockApi NativeClock = {
     .GetTime = clock_gettime, .GetRes = clock_getres, .Sleep = nanosleep
 };
+
+unsigned ClockUptimeMs(void) {
+    if (!origin || !frequency) return 0;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC,&now);
+    return (unsigned)(now.tv_sec*1000 + now.tv_nsec/1000000);
+}
