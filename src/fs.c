@@ -1362,6 +1362,7 @@ static BOOLEAN EfsEntry(const char *path, FsDirEntry *out) {
     out->Attributes = out->IsDirectory ? 0x10 : 0x20;
     if (volume->disk == CD_DISK) out->Attributes |= 1;
     out->FileSize = out->IsDirectory ? 0 : (UINT32)inode.size_bytes;
+    out->EfsModified = inode.modified_ts;
     strcpy(out->EfsPath, path);
     const char *leaf = strrchr(path, '/');
     leaf = leaf && leaf[1] ? leaf + 1 : path;
@@ -1748,6 +1749,20 @@ static BOOLEAN AllocDirSlot(UINT32 dirCluster, UINT64 *OutLba, UINT32 *OutOffset
     return TRUE;
 }
 
+static void SetFatWriteTime(FatDirItem *item) {
+    // FAT dates start in 1980. Keep the directory record consistent with
+    // DOS FindFirst even when no usable wall clock is available.
+    time_t now = time(NULL);
+    struct tm local;
+    UINT16 date = 0x21, clock = 0;
+    if (localtime_r(&now, &local) && local.tm_year >= 80 && local.tm_year <= 207) {
+        date = ((local.tm_year - 80) << 9) | ((local.tm_mon + 1) << 5) | local.tm_mday;
+        clock = (local.tm_hour << 11) | (local.tm_min << 5) | (local.tm_sec / 2);
+    }
+    item->WrtDate = date;
+    item->WrtTime = clock;
+}
+
 BOOLEAN FsCreatePath(const CHAR8 *Path, BOOLEAN IsDirectory, FsDirEntry *OutEntry) {
     if (FsIsCdPath((const char *)Path)) return FALSE;
     if (!gWriteSectors || !gReadSectors || !Path) return FALSE;
@@ -1801,17 +1816,9 @@ BOOLEAN FsCreatePath(const CHAR8 *Path, BOOLEAN IsDirectory, FsDirEntry *OutEntr
     FatDirItem *item = (FatDirItem *)(gSectorBuf + slotOffset);
     memset(item, 0, sizeof(FatDirItem));
     Build83Name(leaf, item->Name);
-    // FAT dates start in 1980. Keep the directory record consistent with
-    // DOS FindFirst even when no usable wall clock is available.
-    time_t now = time(NULL);
-    struct tm local;
-    UINT16 date = 0x21, clock = 0;
-    if (localtime_r(&now, &local) && local.tm_year >= 80 && local.tm_year <= 207) {
-        date = ((local.tm_year - 80) << 9) | ((local.tm_mon + 1) << 5) | local.tm_mday;
-        clock = (local.tm_hour << 11) | (local.tm_min << 5) | (local.tm_sec / 2);
-    }
-    item->CrtDate = item->LstAccDate = item->WrtDate = date;
-    item->CrtTime = item->WrtTime = clock;
+    SetFatWriteTime(item);
+    item->CrtDate = item->LstAccDate = item->WrtDate;
+    item->CrtTime = item->WrtTime;
     item->Attr = IsDirectory ? FAT_ATTR_DIRECTORY : 0x20;
     item->FirstClusterHi = (UINT16)(firstCluster >> 16);
     item->FirstClusterLo = (UINT16)(firstCluster & 0xFFFF);
@@ -1827,8 +1834,8 @@ BOOLEAN FsCreatePath(const CHAR8 *Path, BOOLEAN IsDirectory, FsDirEntry *OutEntr
         OutEntry->Attributes     = item->Attr;
         OutEntry->FirstCluster   = firstCluster;
         OutEntry->FileSize       = 0;
-        OutEntry->WriteTime      = clock;
-        OutEntry->WriteDate      = date;
+        OutEntry->WriteTime      = item->WrtTime;
+        OutEntry->WriteDate      = item->WrtDate;
         OutEntry->IsDirectory    = IsDirectory;
         OutEntry->DirEntryLba    = slotLba;
         OutEntry->DirEntryOffset = slotOffset;
@@ -1971,6 +1978,15 @@ fail:
     free(clusters);
     return FALSE;
 }
+BOOLEAN FsTouch(const FsDirEntry *entry) {
+    if (!SelectVolume(entry->Drive) || volume->disk == CD_DISK) return FALSE;
+    if (volume->efs) return efs_touch(volume->efs, entry->EfsPath) == EFS_OK;
+    if (!entry->DirEntryLba || !gWriteSectors ||
+        !gReadSectors(entry->DirEntryLba,1,gSectorBuf)) return FALSE;
+    SetFatWriteTime((FatDirItem *)(gSectorBuf + entry->DirEntryOffset));
+    return gWriteSectors(entry->DirEntryLba,1,gSectorBuf) && FsFlushWrites();
+}
+
 BOOLEAN FsDeletePath(const CHAR8 *Path) {
     if (FsIsCdPath((const char *)Path)) return FALSE;
     FsDirEntry entry;

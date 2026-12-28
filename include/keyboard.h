@@ -24,6 +24,7 @@ VOID KbdStartWorker(VOID);
 VOID KbdTimerInterrupt(VOID);
 VOID KbdInit(VOID);
 VOID KbdReset(VOID);
+int KbdTakeSignal(void);
 CHAR8 KbdGetChar(VOID);
 BOOLEAN KbdTryGetChar(CHAR8 *OutChar);
 size_t ConsoleReadLine(char *buf, size_t maxLen);

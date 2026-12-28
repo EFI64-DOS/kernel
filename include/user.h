@@ -19,5 +19,9 @@ int ExecEdosProgram(const uint8_t *, size_t, char *const [], OsApi *, const char
 // Consumes both image and permissions, even on failure.
 int UserRun(void *image, size_t size, uint8_t *permissions, size_t entry, size_t stack,
             char *const argv[], OsApi *api, const char *path);
+int UserInterrupted(void);
+int UserIsShell(void);
+int UserRaw(void);
+void UserTimer(uint64_t *frame);
 void UserFault(unsigned vector, uint64_t error, uint64_t rip, uint64_t address);
 #endif

@@ -815,7 +815,7 @@ int stat(const char *file, struct stat *st) {
     st->st_mode = entry.IsDirectory ? (S_IFDIR | 0755) :
                   (S_IFREG | ((entry.Attributes & 0x01) ? 0444 : 0666));
     st->st_size    = entry.IsDirectory ? 0 : (off_t)entry.FileSize;
-    st->st_mtime   = FatEntryWriteTime(&entry);
+    st->st_mtime   = FsIsEfs(entry.Drive) ? (time_t)entry.EfsModified : FatEntryWriteTime(&entry);
     st->st_blksize = 512;
     st->st_blocks  = (entry.FileSize + 511) / 512;
     return 0;
@@ -1329,4 +1329,11 @@ int pipe(int pipefd[2]) {
     (void)pipefd;
     errno = ENOSYS;
     return -1;
+}
+
+// Kernel-hosted PDCurses (Setup) reads the keyboard directly. Only Ring 3
+// programs need to change the terminal signal policy.
+int edos_tty_raw(int enabled) {
+    (void)enabled;
+    return 0;
 }

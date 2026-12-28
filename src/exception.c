@@ -122,10 +122,11 @@ static void wait_for_key(void)
     while (!KbdTryGetChar(&key)) __asm__ __volatile__("pause");
 }
 
-void X64ExceptionDispatch(uint64_t vector, const uint64_t *frame)
+void X64ExceptionDispatch(uint64_t vector, uint64_t *frame)
 {
     if (vector == 32) {
         KbdTimerInterrupt();
+        if ((frame[2] & 3) == 3) UserTimer(frame);
         return;
     }
     uint64_t rip = frame[1]; // normalized vector, error code, RIP, CS, RFLAGS

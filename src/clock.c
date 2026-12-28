@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include "os_api.h"
 #include "clock.h"
+#include "user.h"
 #include "font.h"
 #include "serial.h"
 #include "thread.h"
@@ -149,7 +150,6 @@ int gettimeofday(struct timeval *tv, void *tz) {
 }
 
 int nanosleep(const struct timespec *req, struct timespec *remaining) {
-    (void)remaining; // No signal delivery or EINTR on this kernel.
     if (!req) { errno = EFAULT; return -1; }
     if (req->tv_sec < 0 || req->tv_nsec < 0 || req->tv_nsec >= 1000000000L) {
         errno = EINVAL;
@@ -163,6 +163,14 @@ int nanosleep(const struct timespec *req, struct timespec *remaining) {
     uint64_t duration = (uint64_t)req->tv_sec * frequency + fraction;
     uint64_t start = elapsedTicks();
     while (elapsedTicks() - start < duration) {
+        if (UserInterrupted()) {
+            uint64_t elapsed = elapsedTicks() - start;
+            uint64_t left = elapsed < duration ? duration - elapsed : 0;
+            if (remaining) *remaining = (struct timespec){left / frequency,
+                (left % frequency) * NS_PER_SEC / frequency};
+            errno = EINTR;
+            return -1;
+        }
         ThreadYield();
         __asm__ volatile("pause");
     }

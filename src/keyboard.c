@@ -1,5 +1,8 @@
+#include "user.h"
+#include <string.h>
 #include "ip_stack.h"
 #include <keyboard.h>
+#include <signal.h>
 #include <serial.h>
 #include "font.h"
 #include "thread.h"
@@ -163,6 +166,9 @@ static CHAR8 KbdTranslateScanCode(UINT8 ScanCode) {
     if ((held[KBD_LCTRL] || held[KBD_RCTRL]) &&
         ((Ch >= 'a' && Ch <= 'z') || (Ch >= 'A' && Ch <= 'Z')))
         return Ch & 0x1f;
+
+    if ((held[KBD_LCTRL] || held[KBD_RCTRL]) && Ch >= '[' && Ch <= '_')
+        return Ch & 31;
 
     // Apply Caps Lock to alphabetic characters
     if (mCapsLock && Ch >= 'a' && Ch <= 'z') {
@@ -391,6 +397,21 @@ BOOLEAN KbdTryGetChar(CHAR8 *OutChar) {
     return available;
 }
 
+int KbdTakeSignal(void) {
+    UINT64 flags = InputLock();
+    int sig = 0;
+    for (UINT8 i = gKeyHead; i != gKeyTail; ++i) {
+        CHAR8 c = gKeyQueue[i];
+        sig = c == 3 ? SIGINT : c == 28 ? SIGQUIT : c == 26 ? SIGTSTP : 0;
+        if (sig) {
+            gKeyHead = i + 1;
+            break;
+        }
+    }
+    InputUnlock(flags);
+    return sig;
+}
+
 CHAR8 KbdGetChar(VOID) {
     CHAR8 Ch;
     while (!KbdTryGetChar(&Ch)) {
@@ -399,35 +420,117 @@ CHAR8 KbdGetChar(VOID) {
     return Ch;
 }
 
-size_t ConsoleReadLine(char *buf, size_t maxLen) {
-    if (!buf || maxLen == 0) return 0;
-    size_t count = 0;
+// The shell uses cooked input. Raw readers still receive the original ANSI
+// sequences and control bytes. Keep history only for the initial shell.
+static char history[8][512];
+static unsigned historyCount;
 
+static void moveLeft(size_t n) {
+    while (n--) ConsoleWrite("\033[D",3);
+}
+
+size_t ConsoleReadLine(char *buf, size_t maxLen) {
+    if (!buf || !maxLen) return 0;
+    size_t len=0, pos=0;
+    unsigned back=0;
     while (1) {
         CHAR8 c;
         while (!KbdTryGetChar(&c)) {
             IpPoll();
             ThreadYield();
         }
-
-        if (c == '\b') {
-            if (count > 0) {
-                count--;
-                PutChar('\b');
+        if (c==27) {
+            CHAR8 seq;
+            if (!KbdTryGetChar(&seq) || (seq!='[' && seq!='O') || !KbdTryGetChar(&seq)) continue;
+            if (seq>='0' && seq<='9') {
+                CHAR8 end;
+                do {
+                    if (!KbdTryGetChar(&end)) break;
+                } while (end>='0' && end<='9');
+                if (seq!='3') continue;
+                c=127;
+            } else {
+                switch (seq) {
+                case 'A': c=16; break;
+                case 'B': c=14; break;
+                case 'C': c=6; break;
+                case 'D': c=2; break;
+                case 'H': c=1; break;
+                case 'F': c=5; break;
+                default: continue;
+                }
             }
+        }
+        if (c==3 || c==28 || c==26) {
+            ConsoleWrite("\033[K",3);
+            PutChar('^'); PutChar(c+'@'); PutChar('\r'); PutChar('\n');
+            return 0;
+        }
+        if (c==4 && !len) return SIZE_MAX;
+        if (c=='\n' || c=='\r') {
+            PutChar('\r'); PutChar('\n');
+            if (UserIsShell() && len && len<sizeof history[0]) {
+                char *slot=history[historyCount++ % 8];
+                memcpy(slot,buf,len);
+                slot[len]=0;
+            }
+            return len;
+        }
+        if (c==12) {
+            ConsoleWrite("\033[2J\033[H",7);
+            ConsoleWrite(buf,len);
+            moveLeft(len-pos);
             continue;
         }
-
-        if (c == '\n' || c == '\r') {
-            PutChar('\r');
-            PutChar('\n');
-            buf[count] = '\0';
-            return count;
+        if (c==1 || c==2) {
+            size_t n=c==1 ? pos : !!pos;
+            moveLeft(n); pos-=n;
+            continue;
         }
-
-        if (count + 1 < maxLen) {
+        if (c==5 || c==6) {
+            size_t n=c==5 ? len-pos : pos<len;
+            ConsoleWrite(buf+pos,n); pos+=n;
+            continue;
+        }
+        if (c==16 || c==14) {
+            if (!UserIsShell()) continue;
+            if (c==16 && back<8 && back<historyCount) back++;
+            else if (c==14 && back) back--;
+            else continue;
+            moveLeft(pos);
+            const char *saved=back ? history[(historyCount-back)%8] : "";
+            len=strlen(saved);
+            if (len>=maxLen) len=maxLen-1;
+            memcpy(buf,saved,len);
+            pos=0;
+        } else if (c==21 || c==23 || c=='\b') {
+            size_t start=pos;
+            if (c==21) start=0;
+            else if (c==23) {
+                while (start && buf[start-1]==' ') start--;
+                while (start && buf[start-1]!=' ') start--;
+            } else if (start) start--;
+            moveLeft(pos-start);
+            memmove(buf+start,buf+pos,len-pos);
+            len-=pos-start;
+            pos=start;
+        } else if (c==11) len=pos;
+        else if (c==127 || c==4) {
+            if (pos==len) continue;
+            memmove(buf+pos,buf+pos+1,len-pos-1);
+            len--;
+        } else {
+            if (c=='\t') c=' ';
+            if (c<32 || len+1>=maxLen) continue;
+            memmove(buf+pos+1,buf+pos,len-pos);
+            buf[pos++]=c;
+            len++;
             PutChar(c);
-            buf[count++] = (char)c;
+            if (pos==len) continue;
         }
+        ConsoleWrite(buf+pos,len-pos);
+        ConsoleWrite("\033[K",3);
+        if (c==16 || c==14) pos=len;
+        moveLeft(len-pos);
     }
 }

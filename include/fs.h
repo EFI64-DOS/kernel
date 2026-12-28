@@ -26,6 +26,7 @@ typedef struct _FsDirEntry {
     UINT16  WriteDate;      // FAT packed write date
     BOOLEAN IsDirectory;
     BOOLEAN IsCd;
+    UINT64 EfsModified;
     char EfsPath[256]; // Volume-relative path for EFS file and directory operations
     UINT8 Drive; // DOS drive index, C = 2
     UINT64  DirEntryLba;    // Physical LBA of the 32-byte 8.3 directory entry
@@ -63,6 +64,7 @@ UINT32  FsReadFile(const FsDirEntry *Entry, VOID *Buffer, UINT32 MaxBytes);
 // Physical FAT write operations
 BOOLEAN FsCreatePath(const CHAR8 *Path, BOOLEAN IsDirectory, FsDirEntry *OutEntry);
 BOOLEAN FsWriteFile(FsDirEntry *Entry, const VOID *Buffer, UINT32 Size);
+BOOLEAN FsTouch(const FsDirEntry *entry);
 BOOLEAN FsDeletePath(const CHAR8 *Path);
 BOOLEAN FsRenamePath(const CHAR8 *OldPath, const CHAR8 *NewPath);
 BOOLEAN FsSetAttributes(const CHAR8 *Path, UINT8 mask, UINT8 value);

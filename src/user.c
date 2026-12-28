@@ -1,6 +1,8 @@
 #include "user.h"
 #include "installer.h"
 #include <strings.h>
+#include <signal.h>
+#include <stdio.h>
 #include <unistd.h>
 #include "boot_commands.h"
 #include "user_fd.h"
@@ -28,7 +30,7 @@
 
 // PID 1 represents the shell. A zombie retains only its slot.
 typedef struct {
-    int pid, parent, exited, status;
+    int pid, parent, exited, status, ttySignal;
 } ProcessSlot;
 static ProcessSlot processes[64];
 static int lastPid = 1;
@@ -42,6 +44,8 @@ struct UserProcess {
     char *const *execEnv;
     uint8_t *image, *permissions, *block;
     size_t size, entry, stack;
+    uintptr_t signalEntry;
+    int pending, raw;
     int argc, loading, fault, shell, setupClient;
     void *heap;
     size_t heapSize;
@@ -255,8 +259,10 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
     case SYS_ERROR:
         return p->error;
     case SYS_KEY:
-        if (VALID(a, sizeof(KbdEvent), 1))
+        if (VALID(a, sizeof(KbdEvent), 1)) {
+            p->raw = 1;
             return api->PollKey((void *)a);
+        }
         break;
     case SYS_GETPID: return p->slot->pid;
     case SYS_GETPPID: return p->slot->parent;
@@ -308,6 +314,84 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
         if (stringOk(p, a, 512) && VALID(b, sizeof(struct stat), 1))
             return f->Stat((char *)a, (void *)b);
         break;
+    case SYS_TTY_RAW:
+        p->raw = !!a;
+        return 0;
+    case SYS_SIGNAL_ENTRY:
+        if (!VALID(a,1,0)) break;
+        p->signalEntry = a;
+        return 0;
+    case SYS_SIGNAL_TAKE: {
+        int sig = p->pending;
+        p->pending = 0;
+        return sig;
+    }
+    case SYS_SIGNAL_EXIT:
+        if (a != SIGINT && a != SIGQUIT && a != SIGTSTP) break;
+        if (a == SIGTSTP) {
+            // There is no background job table. Pause the foreground task
+            // in place until the user resumes or interrupts it.
+            api->Print("^Z  Paused. Ctrl-Q resumes.\n");
+            CHAR8 ch;
+            for (;;) {
+                if (KbdTryGetChar(&ch)) {
+                    if (ch == 17) return 0;
+                    if (ch == 3 || ch == 28) {
+                        p->pending = ch == 3 ? SIGINT : SIGQUIT;
+                        return 1;
+                    }
+                }
+                ThreadYield();
+            }
+        }
+        p->fault = (int)a;
+        UserLeave(128 + (int)a);
+    case SYS_RESOLVE:
+        if (!stringOk(p,a,256) || !VALID(b,256,1)) break;
+        if (FsResolvePath((char *)a,(char *)b)) return 0;
+        p->error = ENAMETOOLONG;
+        return -1;
+    case SYS_UNLINK:
+    case SYS_RMDIR:
+    case SYS_RENAME:
+    case SYS_TOUCH: {
+        if (!stringOk(p,a,256) || (op == SYS_RENAME && !stringOk(p,b,256))) break;
+        char path[256], dest[256];
+        FsDirEntry entry;
+        if (!*(char *)a || !FsResolvePath((char *)a,path) ||
+            !FsFindPath((CHAR8 *)path,&entry)) { p->error=ENOENT; return -1; }
+        if (FsIsCdPath(path)) { p->error=EROFS; return -1; }
+        if (op == SYS_TOUCH) {
+            if (FsTouch(&entry)) return 0;
+            p->error=ENOTSUP;
+            return -1;
+        }
+        if (!path[3]) { p->error=EBUSY; return -1; }
+        if (op == SYS_RENAME) {
+            if (!*(char *)b || !FsResolvePath((char *)b,dest) || !dest[3]) {
+                p->error=EINVAL;
+                return -1;
+            }
+            FsDirEntry target;
+            if (FsFindPath((CHAR8 *)dest,&target) && target.IsDirectory) {
+                p->error=EISDIR;
+                return -1;
+            }
+            return rename(path,dest);
+        }
+        if (op == SYS_UNLINK) {
+            if (entry.IsDirectory) { p->error=EISDIR; return -1; }
+            return unlink(path);
+        }
+        if (!entry.IsDirectory) { p->error=ENOTDIR; return -1; }
+        FsDirEntry children[3];
+        unsigned count = FsListDir(&entry,children,3);
+        for (unsigned i=0; i<count; i++) {
+            const char *name = (const char *)children[i].Name;
+            if (strcmp(name,".") && strcmp(name,"..")) { p->error=ENOTEMPTY; return -1; }
+        }
+        return rmdir(path);
+    }
     case SYS_MKDIR:
         if (stringOk(p, a, 512))
             return f->Mkdir((char *)a, b);
@@ -339,6 +423,51 @@ intptr_t syscall_dispatch(uintptr_t op, uintptr_t a, uintptr_t b, uintptr_t c) {
     if (result < 0 && !p->error)
         p->error = p->api.LastError();
     return result;
+}
+
+int UserRaw(void) { return activeUser && activeUser->raw; }
+int UserIsShell(void) { return activeUser && activeUser->shell; }
+
+// A blocked descriptor reports EINTR to the runtime. A compute-bound
+// application instead resumes through its Ring 3 trampoline after IRET.
+int UserInterrupted(void) {
+    UserProcess *p = activeUser;
+    if (!p || !p->signalEntry || p->raw) return 0;
+    if (p->pending) return p->pending;
+    if (p->slot->ttySignal) {
+        p->pending = p->slot->ttySignal;
+        p->slot->ttySignal = 0;
+    } else {
+        p->pending = KbdTakeSignal();
+        // Hush runs foreground pipeline stages as sibling processes.
+        // Wake blocked siblings too, without signalling the waiting shell.
+        if (p->pending && p->pending != SIGTSTP && !p->shell && p->slot->parent != 1) {
+            for (unsigned i=0; i<sizeof processes/sizeof *processes; i++) {
+                ProcessSlot *q = &processes[i];
+                if (q != p->slot && q->parent == p->slot->parent && !q->exited)
+                    q->ttySignal = p->pending;
+            }
+        }
+    }
+    return p->pending;
+}
+
+void UserTimer(uint64_t *frame) {
+    UserProcess *p = activeUser;
+    if (!p || p->pending || !UserInterrupted()) return;
+    uintptr_t sp = frame[4] - sizeof(uint64_t);
+    if (p->shell && p->pending != SIGINT) {
+        p->pending = 0;
+        return;
+    }
+    if (!VmmUserRange(p->root,sp,sizeof(uint64_t),1)) {
+        UserFault(14, 6, frame[1], sp);
+        return;
+    }
+    // MS x64 has no red zone. Never restore a kernel context from this stack.
+    memcpy((void *)sp,&frame[1],sizeof(uint64_t));
+    frame[4] = sp;
+    frame[1] = p->signalEntry;
 }
 
 void UserFault(unsigned vector, uint64_t error, uint64_t rip, uint64_t address) {
@@ -497,6 +626,8 @@ static int forkProcess(UserProcess *p) {
     if (!child) goto nomem;
     *child = (UserProcess){.api = p->api, .depth = p->depth, .size = p->size,
                            .stack = p->stack, .entry = p->entry};
+    child->signalEntry = p->signalEntry;
+    child->raw = p->raw;
     child->image = VmmAllocate(p->size);
     size_t pages = PAGE_ROUND(p->size) / 4096;
     child->permissions = HeapTryAlloc(pages);

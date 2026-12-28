@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "user_fd.h"
+#include "user.h"
 #include "heap.h"
 #include "keyboard.h"
 #include "thread.h"
@@ -123,6 +124,7 @@ static int pipeIO(Description *d, unsigned char *buf, unsigned len, int writing)
         if (!room || (writing && len <= PIPE_CAPACITY && room < len)) {
             if (d->flags & O_NONBLOCK)
                 return done ? (int)done : fail(EAGAIN);
+            if (!done && UserInterrupted()) return fail(EINTR);
             ThreadYield();
             continue;
         }
@@ -251,14 +253,22 @@ intptr_t FdCall(const OsApi *api, UserFd *table, uintptr_t op, uintptr_t a, uint
         if (h == 0) {
             CHAR8 ch;
             if (d->flags & O_NONBLOCK) {
+                if (UserInterrupted()) return fail(EINTR);
                 if (!KbdTryGetChar(&ch))
                     return fail(EAGAIN);
             } else if (op == SYS_READLINE) {
                 size_t len = ConsoleReadLine((char *)b,c);
+                if (len == SIZE_MAX) return 0;
                 ((char *)b)[len] = '\n';
                 return len+1;
-            } else
-                ch = api->GetChar();
+            } else {
+                for (;;) {
+                    if (UserInterrupted()) return fail(EINTR);
+                    if (KbdTryGetChar(&ch)) break;
+                    ThreadYield();
+                }
+                if (ch == 4 && !UserRaw()) return 0;
+            }
             *(char *)b = ch == '\r' ? '\n' : ch;
             return 1;
         }
