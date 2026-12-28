@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.22)
+project(process_probe LANGUAGES C)
+find_package(efi64dos CONFIG REQUIRED)
+add_executable(PROC.EXE process.c)
+target_link_libraries(PROC.EXE PRIVATE EFI64DOS::runtime)

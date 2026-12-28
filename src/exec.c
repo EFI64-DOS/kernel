@@ -114,10 +114,10 @@ int ExecPeProgram(const char *path, char *const argv[]) {
     fseek(f, 0, SEEK_END);
     long fileSize = ftell(f);
     fseek(f, 0, SEEK_SET);
-    if (fileSize < (long)sizeof(EdosExecHeader) || fileSize > (128L<<20)) { fclose(f); return -1; }
+    if (fileSize < (long)sizeof(EdosExecHeader) || fileSize > (128L<<20)) { fclose(f); return -2; }
 
     uint8_t *raw = (uint8_t *)HeapTryAlloc((size_t)fileSize);
-    if (!raw) { fclose(f); return -1; }
+    if (!raw) { fclose(f); return -3; }
     size_t bytes = fread(raw, 1, (size_t)fileSize, f);
     fclose(f);
     if (bytes != (size_t)fileSize) { free(raw); return -2; }
@@ -219,6 +219,7 @@ int ExecPeProgram(const char *path, char *const argv[]) {
         }
     }
     rc = UserRun(image, size, perm, opt->AddressOfEntryPoint, stack, argv, &api);
+    image = perm = NULL; // ownership transferred to UserRun
 done:
     free(perm);
     VmmFree(image);

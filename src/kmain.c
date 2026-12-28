@@ -362,10 +362,12 @@ int KernelShell(const BootInfo *info) {
             if (!strcasecmp(line, "net off") || !strcasecmp(line, "net test"))
                 IpStop();
             NetCommand(line + (line[3] ? 4 : 3));
+        } else if (!strcasecmp(line, "setup")) {
+            RunSetup();
         } else if (!strcasecmp(line, "install")) {
             RunInstaller(info->RuntimeServices != NULL);
         } else if (!strcasecmp(line, "help")) {
-            printf("Available commands: ver, help, net [test|off], dhcp, dns HOST, ntp [HOST [local [gateway]]], install, cls, echo, dir [path], type, copy, mkdir, del, ren, cd, C:, D:, dos, java, cpu [386|486], video [vga|voodoo3], bootc [rw]\n");
+            printf("Available commands: ver, help, net [test|off], dhcp, dns HOST, ntp [HOST [local [gateway]]], install, setup, cls, echo, dir [path], type, copy, mkdir, del, ren, cd, C:, D:, dos, java, cpu [386|486], video [vga|voodoo3], bootc [rw]\n");
         } else if (!strncasecmp(line, "video", 5) && (!line[5] || line[5] == ' ')) {
             if (!strcasecmp(line, "video voodoo3")) v3_enabled = 1;
             else if (!strcasecmp(line, "video vga")) v3_enabled = 0;

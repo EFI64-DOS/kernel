@@ -33,6 +33,17 @@ UserEnter:
     fxsave64 (%rsp)
     movq activeUser(%rip), %r10
     movq %rsp, (%r10)
+    # A fork child starts with a validated copy of the parent's syscall frame.
+    cmpl $-1, %ecx
+    jne freshImage
+    movw $0x1b, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movq syscallTop(%rip), %rsp
+    subq $624, %rsp
+    xor %eax, %eax
+    jmp syscallReturn
+freshImage:
     pushq $0x1b
     pushq %r9
     pushq $0x202
@@ -87,6 +98,15 @@ UserSyscall:
     movq syscallTop(%rip), %rsp
     pushq savedUserRsp(%rip)
     pushq %rcx
+    # Frame copied by fork: FXSAVE, eight nonvolatiles, RIP and RSP.
+    pushq %rbx
+    pushq %rbp
+    pushq %rdi
+    pushq %rsi
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
     subq $544, %rsp
     fxsave64 32(%rsp)
     fxrstor64 cleanFx(%rip)
@@ -95,7 +115,7 @@ UserSyscall:
     shrq $39, %r11
     cmpq $128, %r11
     jne badReturn
-    movq 552(%rsp), %r11
+    movq 616(%rsp), %r11
     shrq $39, %r11
     cmpq $128, %r11
     jne badReturn
@@ -106,8 +126,17 @@ UserSyscall:
     sti
     call syscall_dispatch
     cli
+syscallReturn:
     fxrstor64 32(%rsp)
     addq $544, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rsi
+    popq %rdi
+    popq %rbp
+    popq %rbx
     popq %rcx
     xor %edx,%edx
     xor %r8d,%r8d

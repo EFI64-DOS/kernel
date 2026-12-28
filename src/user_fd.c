@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include "user_fd.h"
+#include "heap.h"
+#include "keyboard.h"
+#include "thread.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+enum { PIPE_CAPACITY = 4096 };
+typedef struct {
+    unsigned head, used;
+    int readers, writers;
+    unsigned char data[PIPE_CAPACITY];
+} Pipe;
+
+// One description per open or pipe endpoint. Duplicates share flags,
+// offset and endpoint lifetime. Only close-on-exec belongs to the slot.
+typedef struct Description {
+    int refs, handle, flags;
+    const OsFileApi *backend;
+    Pipe *pipe;
+} Description;
+
+static int fail(int code) {
+    errno = code;
+    return -1;
+}
+
+static int vacant(UserFd *table, int first) {
+    for (int i = first; i < OS_FD_LIMIT; ++i)
+        if (!table[i].file)
+            return i;
+    return fail(EMFILE);
+}
+
+static int install(UserFd *slot, int handle, int flags, const OsFileApi *backend, Pipe *pipe) {
+    Description *d = HeapTryAlloc(sizeof *d);
+    if (!d)
+        return fail(ENOMEM);
+    *d = (Description){1, handle, flags & (O_ACCMODE | O_APPEND | O_NONBLOCK), backend, pipe};
+    *slot = (UserFd){d, (flags & _FNOINHERIT) ? FD_CLOEXEC : 0};
+    return 0;
+}
+
+static int drop(UserFd *slot) {
+    Description *d = slot->file;
+    *slot = (UserFd){0};
+    if (--d->refs)
+        return 0;
+    int rc = 0;
+    Pipe *q = d->pipe;
+    if (q) {
+        if ((d->flags & O_ACCMODE) == O_RDONLY)
+            q->readers--;
+        else
+            q->writers--;
+        if (!q->readers && !q->writers)
+            free(q);
+    } else if (d->handle >= 3)
+        rc = d->backend->Close(d->handle);
+    free(d);
+    return rc;
+}
+
+int FdInit(UserFd *table) {
+    for (int i = 0; i < 3; ++i)
+        if (install(table + i, i, i ? O_WRONLY : O_RDONLY, NULL, NULL))
+            return -1;
+    return 0;
+}
+
+void FdCopy(UserFd *to, const UserFd *from) {
+    for (int i = 0; i < OS_FD_LIMIT; ++i) {
+        to[i] = from[i];
+        if (to[i].file)
+            to[i].file->refs++;
+    }
+}
+
+void FdCloseAll(UserFd *table, int execOnly) {
+    for (int i = 0; i < OS_FD_LIMIT; ++i)
+        if (table[i].file && (!execOnly || (table[i].flags & FD_CLOEXEC)))
+            drop(table + i);
+}
+
+static int makePipe(UserFd *table, void *out) {
+    int pair[2];
+    pair[0] = vacant(table, 0);
+    if (pair[0] < 0 || (pair[1] = vacant(table, pair[0] + 1)) < 0)
+        return -1;
+    Pipe *q = HeapTryAlloc(sizeof *q);
+    if (!q)
+        return fail(ENOMEM);
+    *q = (Pipe){.readers = 1};
+    if (install(table + pair[0], -1, O_RDONLY, NULL, q)) {
+        free(q);
+        return -1;
+    }
+    if (install(table + pair[1], -1, O_WRONLY, NULL, q)) {
+        drop(table + pair[0]);
+        return -1;
+    }
+    q->writers = 1;
+    memcpy(out, pair, sizeof pair);
+    return 0;
+}
+
+// Single CPU, cooperative scheduling. Never yield while modifying the ring.
+// Writes up to PIPE_CAPACITY are atomic, including across the wrap point.
+static int pipeIO(Description *d, unsigned char *buf, unsigned len, int writing) {
+    Pipe *q = d->pipe;
+    unsigned done = 0;
+    while (done < len) {
+        if (writing && !q->readers)
+            return done ? (int)done : fail(EPIPE);
+        if (!writing && !q->used && !q->writers)
+            return 0;
+        unsigned room = writing ? PIPE_CAPACITY - q->used : q->used;
+        if (!room || (writing && len <= PIPE_CAPACITY && room < len)) {
+            if (d->flags & O_NONBLOCK)
+                return done ? (int)done : fail(EAGAIN);
+            ThreadYield();
+            continue;
+        }
+        unsigned pos = writing ? (q->head + q->used) % PIPE_CAPACITY : q->head;
+        unsigned n = room < len - done ? room : len - done;
+        unsigned first = n < PIPE_CAPACITY - pos ? n : PIPE_CAPACITY - pos;
+        if (writing) {
+            memcpy(q->data + pos, buf + done, first);
+            memcpy(q->data, buf + done + first, n - first);
+            q->used += n;
+            done += n;
+        } else {
+            memcpy(buf, q->data + pos, first);
+            memcpy(buf + first, q->data, n - first);
+            q->head = (pos + n) % PIPE_CAPACITY;
+            q->used -= n;
+            return n;
+        }
+    }
+    return done;
+}
+
+intptr_t FdCall(const OsApi *api, UserFd *table, uintptr_t op, uintptr_t a, uintptr_t b, uintptr_t c) {
+    if (op == SYS_PIPE)
+        return makePipe(table, (void *)a);
+    if (op == SYS_OPEN) {
+        if ((b & O_ACCMODE) == O_ACCMODE)
+            return fail(EINVAL);
+        int fd = vacant(table, 0);
+        if (fd < 0)
+            return -1;
+        int h = api->Files->Open((char *)a, b, 0666);
+        if (h < 0)
+            return -1;
+        if (install(table + fd, h, b, api->Files, NULL)) {
+            api->Files->Close(h);
+            return fail(ENOMEM);
+        }
+        return fd;
+    }
+    if (a >= OS_FD_LIMIT || !table[a].file)
+        return fail(EBADF);
+    Description *d = table[a].file;
+    int h = d->handle;
+    switch (op) {
+    case SYS_CLOSE:
+        return drop(table + a);
+    case SYS_DUP:
+    case SYS_DUP2: {
+        if (op == SYS_DUP2 && b >= OS_FD_LIMIT)
+            return fail(EBADF);
+        int dst = op == SYS_DUP ? vacant(table, 0) : (int)b;
+        if (dst < 0 || dst == (int)a)
+            return dst;
+        if (table[dst].file)
+            drop(table + dst);
+        d->refs++;
+        table[dst] = (UserFd){d, 0};
+        return dst;
+    }
+    case SYS_FCNTL:
+        switch (b) {
+        case F_GETFD:
+            return table[a].flags;
+        case F_SETFD:
+            table[a].flags = c & FD_CLOEXEC;
+            return 0;
+        case F_GETFL:
+            return d->flags;
+        case F_SETFL:
+            d->flags = (d->flags & O_ACCMODE) | (c & (O_NONBLOCK | O_APPEND));
+            return 0;
+        default:
+            return fail(EINVAL);
+        }
+    case SYS_FSTAT:
+        if (h >= 3)
+            return d->backend->Fstat(h, (void *)b);
+        memset((void *)b, 0, sizeof(struct stat));
+        ((struct stat *)b)->st_mode = d->pipe ? S_IFIFO : S_IFCHR;
+        return 0;
+    case SYS_SEEK:
+        return h < 3 ? fail(ESPIPE) : d->backend->Seek(h, (off_t)b, c);
+    case SYS_SYNC:
+        return h < 3 ? fail(EINVAL) : d->backend->Sync(h);
+    case SYS_WRITE:
+    case SYS_READ: {
+        int writing = op == SYS_WRITE;
+        if ((d->flags & O_ACCMODE) == (writing ? O_RDONLY : O_WRONLY))
+            return fail(EBADF);
+        if (!c)
+            return 0;
+        if (d->pipe)
+            return pipeIO(d, (void *)b, c, writing);
+        if (writing && h < 3) {
+            char text[128];
+            for (size_t pos = 0; pos < c;) {
+                size_t n = 0;
+                while (pos < c && n < sizeof text - 1) {
+                    char ch = ((char *)b)[pos++];
+                    if (!ch)
+                        break;
+                    text[n++] = ch;
+                }
+                text[n] = 0;
+                if (n)
+                    api->Print(text);
+            }
+            return c;
+        }
+        if (writing) {
+            if (h >= 3 && (d->flags & O_APPEND) && d->backend->Seek(h, 0, SEEK_END) < 0)
+                return -1;
+            return d->backend->Write(h, (void *)b, c);
+        }
+        if (h == 0) {
+            CHAR8 ch;
+            if (d->flags & O_NONBLOCK) {
+                if (!KbdTryGetChar(&ch))
+                    return fail(EAGAIN);
+            } else
+                ch = api->GetChar();
+            *(char *)b = ch == '\r' ? '\n' : ch;
+            return 1;
+        }
+        return d->backend->Read(h, (void *)b, c);
+    }
+    default:
+        return fail(ENOSYS);
+    }
+}

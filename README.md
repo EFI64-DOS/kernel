@@ -4,7 +4,7 @@ The x86-64 kernel provides the [shell](src/kmain.c), [EDOS loader](src/edos.c), 
 
 The kernel mounts FAT and [EFS](https://github.com/EFI64-DOS/efs) volumes on DOS drive letters. It probes raw disks, MBR partitions and GPT entries. EFS uses 4096-byte blocks and the existing 512-byte disk callbacks. Rebuild `bootdisk` or `bootiso` after changing `KERNEL.EXE`. See the [shell examples](https://github.com/EFI64-DOS/system#boot-volumes-and-file-commands).
 
-The boot EFS is mounted first as `C:`. On GPT disks the kernel checks the GPT header and entry CRCs, falls back to the backup copy and matches the boot volume ID to an EFS partition with type GUID `31534645-64ed-4f53-9a18-693850ed82b6`. The preceding ESP supplies installer boot files. The built-in [installer](https://github.com/EFI64-DOS/installer) uses the PDCursesMod port and kernel disk drivers. Select the install menu option or run `install`. See the [partitioning and installation guide](https://github.com/EFI64-DOS/system#install-efi64-dos) before changing a disk.
+The boot EFS is mounted first as `C:`. On GPT disks the kernel checks the GPT header and entry CRCs, falls back to the backup copy and matches the boot volume ID to an EFS partition with type GUID `31534645-64ed-4f53-9a18-693850ed82b6`. The preceding ESP supplies installer boot files. The built-in [installer](https://github.com/EFI64-DOS/installer) uses the PDCursesMod port and kernel disk drivers. Select the install menu option or run `install`. On an installed EFS disk, run `setup` to add optional programs without partitioning. See the [partitioning and installation guide](https://github.com/EFI64-DOS/system#install-efi64-dos) before changing a disk.
 
 ## Ethernet and time
 
@@ -59,7 +59,10 @@ The separately licensed data in `include/console_glyphs.h` is an ASCII bitmap su
    carry up to three arguments. RCX and R11 are clobbered. The dispatcher
    checks the complete user range, direction, bounded strings and descriptor
    ownership. SYSRETQ uses sanitized flags and checks both return addresses.
-3. **Lifetime.** Native execution borrows the caller's cooperative thread.
+3. **Lifetime.** Shell launches and synchronous Spawn borrow the caller's
+   cooperative thread. Fork creates a new thread and private memory copy.
+   Exec prepares the replacement while the calling address space is active
+   and releases the old image after returning to the supervisor stack.
    [thread.c](src/thread.c) binds a private CR3 and RSP0 for each invocation,
    including a nested spawn. Kernel workers use the boot root. A switch
    reloads CR3 only if the physical root changes. A user exception returns
@@ -77,3 +80,20 @@ no writable code and DIR64 relocations if rebased. Native apps still share
 the filesystem, console and page-aligned framebuffer. Scheduling is
 cooperative and there are no quotas or protection from CPU starvation.
 The emulator, Java runtime and installer remain kernel components.
+
+## Process regression program
+
+Build `tests/process.c` as `PROC.EXE` with the updated SDK using
+`tests/CMakeLists.txt`, or run the following commands from the workspace
+root after building `bootdisk`.
+
+```sh
+d=cmake-build-debug
+"$d/tinycc/edos-tcc" kernel/tests/process.c -o "$d/PROC.EXE"
+python3 qemu/make_boot_disk.py "$d/legacy/fatboot.bin" "$d/BOOTX64.EFI" "$d/KERNEL.EXE" \
+  boot/blcfg.plist "$d/process.img" --efsctl "$d/legacy/efsctl" --app "$d/PROC.EXE"
+qemu-system-x86_64 -m 512 -nic none -drive file="$d/process.img",format=raw,if=ide,snapshot=on
+```
+
+Choose the DOS prompt and run `proc`. Expect `PROCESS TEST PASS` and exit code
+zero. The program re-executes itself and needs the exact filename above.

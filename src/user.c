@@ -1,4 +1,8 @@
 #include "user.h"
+#include "user_fd.h"
+#include "heap.h"
+#include "thread.h"
+#include <sys/wait.h>
 #include "edos.h"
 #include "keyboard.h"
 #include "font.h"
@@ -18,13 +22,26 @@
 #define ARG_SPACE 65536
 #define RW (VM_USER | VM_WRITE | VM_NX)
 
+// PID 1 represents the shell. A zombie retains only its slot.
+typedef struct {
+    int pid, parent, exited, status;
+} ProcessSlot;
+static ProcessSlot processes[64];
+static int lastPid = 1;
+
 struct UserProcess {
     uintptr_t continuation; // UserEnter / UserLeave
     uint64_t root;
-    OsApi *api;
+    OsApi api;
+    ProcessSlot *slot;
+    UserProcess *replacement;
+    char *const *execEnv;
+    uint8_t *image, *permissions, *block;
+    size_t size, entry, stack;
+    int argc, loading, fault;
     void *heap;
     size_t heapSize;
-    uint8_t owned[OS_FD_LIMIT];
+    UserFd files[OS_FD_LIMIT];
     int error;
     unsigned depth;
 };
@@ -65,7 +82,7 @@ static int stringOk(UserProcess *p, uintptr_t address, size_t max) {
 
 // A nested exec must finish copying argv while the parent's CR3 is active.
 static int spawn(UserProcess *p, uintptr_t path, uintptr_t args) {
-    if (p->depth >= 4 || !p->api->Spawn || !stringOk(p, path, 512))
+    if (p->depth >= 4 || !p->api.Spawn || !stringOk(p, path, 512))
         return -1;
     char *argv[65];
     for (unsigned i = 0; i < 65; ++i) {
@@ -73,7 +90,7 @@ static int spawn(UserProcess *p, uintptr_t path, uintptr_t args) {
             return -1;
         memcpy(&argv[i], (void *)args, 8);
         if (!argv[i])
-            return p->api->Spawn((char *)path, argv);
+            return p->api.Spawn((char *)path, argv);
         if (!stringOk(p, (uintptr_t)argv[i], 512))
             return -1;
         args += 8;
@@ -81,27 +98,76 @@ static int spawn(UserProcess *p, uintptr_t path, uintptr_t args) {
     return -1;
 }
 
-static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b, uintptr_t c) {
-    OsApi *api = p->api;
-    const OsFileApi *f = api->Files;
-    const OsClockApi *clock = api->Clock;
-    if ((op >= SYS_READ && op <= SYS_FSTAT) || op == SYS_SYNC) {
-        if (a >= OS_FD_LIMIT || !p->owned[a]) {
-            p->error = EBADF;
+typedef struct {
+    OsApi api;
+    OsFileApi files;
+    OsClockApi clock;
+    char *argv[513];
+    char *env[513];
+} Params;
+
+static int forkProcess(UserProcess *p);
+
+static int waitChild(UserProcess *p, int pid, int *status, int options) {
+    if ((options & ~WNOHANG) || !pid || pid < -1) {
+        p->error = EINVAL;
+        return -1;
+    }
+    for (;;) {
+        int found = 0;
+        for (unsigned i = 0; i < sizeof processes / sizeof *processes; ++i) {
+            ProcessSlot *child = &processes[i];
+            if (!child->pid || child->parent != p->slot->pid ||
+                (pid != -1 && child->pid != pid)) continue;
+            found = 1;
+            if (!child->exited) continue;
+            if (status) memcpy(status, &child->status, sizeof *status);
+            int result = child->pid;
+            *child = (ProcessSlot){0};
+            return result;
+        }
+        if (!found) {
+            p->error = ECHILD;
             return -1;
         }
+        if (options & WNOHANG) return 0;
+        ThreadYield();
     }
+}
+
+static int checkVector(UserProcess *p, uintptr_t v) {
+    if (!v) return 0;
+    for (unsigned i = 0; i <= 512; ++i, v += sizeof(uintptr_t)) {
+        uintptr_t item;
+        if (!VmmUserRange(p->root, v, sizeof item, 0)) return EFAULT;
+        memcpy(&item, (void *)v, sizeof item);
+        if (!item) return 0;
+        if (!stringOk(p, item, ARG_SPACE)) return EFAULT;
+    }
+    return E2BIG;
+}
+
+static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b, uintptr_t c) {
+    OsApi *api = &p->api;
+    const OsFileApi *f = api->Files;
+    const OsClockApi *clock = api->Clock;
 #define VALID(addr, n, w) VmmUserRange(p->root, (addr), (n), (w))
+    // The installer's in-memory compiler has no process-launch capability.
+    if (!api->Spawn && (op == SYS_FORK || op == SYS_EXECVE)) {
+        p->error = EPERM;
+        return -1;
+    }
     switch (op) {
     case SYS_EXIT:
         UserLeave((int)a);
     case SYS_PRINT:
         if (!stringOk(p, a, 65536))
             break;
-        api->Print((char *)a);
-        return 0;
-    case SYS_CHAR:
-        return api->GetChar();
+        return FdCall(api, p->files, SYS_WRITE, 1, a, strlen((char *)a)) < 0 ? -1 : 0;
+    case SYS_CHAR: {
+        unsigned char ch;
+        return FdCall(api, p->files, SYS_READ, 0, (uintptr_t)&ch, 1) == 1 ? ch : -1;
+    }
     case SYS_ALLOC:
         // Newlib requests one contiguous arena per process.
         if (p->heap || !a || a > (32u << 20))
@@ -128,42 +194,56 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
         if (VALID(a, sizeof(KbdEvent), 1))
             return api->PollKey((void *)a);
         break;
-    case SYS_OPEN: {
-        if (!stringOk(p, a, 512))
-            break;
-        int fd = f->Open((char *)a, (int)b, 0666);
-        if (fd < 0)
-            return -1;
-        if (fd < 3 || fd >= OS_FD_LIMIT) {
-            f->Close(fd);
-            return -1;
-        }
-        p->owned[fd] = 1;
-        return fd;
+    case SYS_GETPID: return p->slot->pid;
+    case SYS_GETPPID: return p->slot->parent;
+    case SYS_FORK: return forkProcess(p);
+    case SYS_WAITPID:
+        if (!b || VALID(b, sizeof(int), 1))
+            return waitChild(p, (int)a, (int *)b, (int)c);
+        break;
+    case SYS_EXECVE: {
+        if (!stringOk(p, a, 512)) break;
+        p->error = checkVector(p, b);
+        if (!p->error) p->error = checkVector(p, c);
+        if (p->error) return -1;
+        // The loader stages a new image without switching CR3. Only leave
+        // the old image after the loader has unwound and released its buffers.
+        p->loading = 1;
+        p->execEnv = (char *const *)c;
+        int rc = api->Spawn((char *)a, (char *const *)b);
+        p->loading = 0;
+        p->execEnv = NULL;
+        if (p->replacement) UserLeave(0);
+        p->error = rc == -3 ? ENOMEM : rc == -2 ? ENOEXEC :
+                   rc == -4 ? E2BIG : errno ? errno : ENOENT;
+        return -1;
     }
+    case SYS_ENVIRON:
+        return PARAMS + offsetof(Params, env);
+    case SYS_OPEN:
+        if (!stringOk(p, a, 512)) break;
+        return FdCall(api, p->files, op, a, b, c);
+    case SYS_PIPE:
+        if (!VALID(a, sizeof(int)*2, 1)) break;
+        return FdCall(api, p->files, op, a, b, c);
     case SYS_READ:
-        if (c <= INT32_MAX && VALID(b, c, 1))
-            return f->Read(a, (void *)b, c);
-        break;
     case SYS_WRITE:
-        if (c <= INT32_MAX && VALID(b, c, 0))
-            return f->Write(a, (void *)b, c);
-        break;
-    case SYS_SEEK:
-        return f->Seek(a, (off_t)b, (int)c);
-    case SYS_CLOSE:
-        p->owned[a] = 0;
-        return f->Close(a);
+        if (c > INT32_MAX || (c && !VALID(b, c, op == SYS_READ))) break;
+        return FdCall(api, p->files, op, a, b, c);
     case SYS_FSTAT:
-        if (VALID(b, sizeof(struct stat), 1))
-            return f->Fstat(a, (void *)b);
-        break;
+        if (!VALID(b, sizeof(struct stat), 1)) break;
+        return FdCall(api, p->files, op, a, b, c);
+    case SYS_SEEK:
+    case SYS_SYNC:
+    case SYS_CLOSE:
+    case SYS_DUP:
+    case SYS_DUP2:
+    case SYS_FCNTL:
+        return FdCall(api, p->files, op, a, b, c);
     case SYS_STAT:
         if (stringOk(p, a, 512) && VALID(b, sizeof(struct stat), 1))
             return f->Stat((char *)a, (void *)b);
         break;
-    case SYS_SYNC:
-        return f->Sync(a);
     case SYS_MKDIR:
         if (stringOk(p, a, 512))
             return f->Mkdir((char *)a, b);
@@ -193,7 +273,7 @@ intptr_t syscall_dispatch(uintptr_t op, uintptr_t a, uintptr_t b, uintptr_t c) {
     p->error = 0;
     intptr_t result = dispatch(p, op, a, b, c);
     if (result < 0 && !p->error)
-        p->error = p->api->LastError();
+        p->error = p->api.LastError();
     return result;
 }
 
@@ -203,19 +283,13 @@ void UserFault(unsigned vector, uint64_t error, uint64_t rip, uint64_t address) 
     // This target's Newlib formats %p as a 32-bit long.
     FsSerialPrintf("Ring 3 exception %u error=%x rip=%08x%08x cr2=%08x%08x\n", vector, (unsigned)error,
                    (unsigned)(rip >> 32), (unsigned)rip, (unsigned)(address >> 32), (unsigned)address);
+    activeUser->fault = vector == 6 ? 4 : vector == 0 ? 8 : 11;
     UserLeave(128 + vector);
 }
 
 // Compatibility thunks for PE applications that use the v4 function table.
 // The table contains only user addresses. Never copy supervisor callbacks.
-typedef struct {
-    OsApi api;
-    OsFileApi files;
-    OsClockApi clock;
-    char *argv[513];
-} Params;
-
-static int setup(UserProcess *p, Params *params, unsigned char *code, char *const argv[]) {
+static int setup(UserProcess *p, Params *params, unsigned char *code, char *const argv[], char *const env[]) {
     // Return from _start: mov r10d,eax; xor eax,eax; syscall; ud2
     memcpy(code, "\x41\x89\xc2\x31\xc0\x0f\x05\x0f\x0b", 9);
     for (int i = 1; i <= SYS_SLEEP; ++i) {
@@ -228,7 +302,7 @@ static int setup(UserProcess *p, Params *params, unsigned char *code, char *cons
     params->files = (OsFileApi){GATE(OPEN),  GATE(READ), GATE(WRITE), GATE(SEEK), GATE(CLOSE),
                                 GATE(FSTAT), GATE(STAT), GATE(SYNC),  GATE(MKDIR)};
     params->clock = (OsClockApi){GATE(TIME), GATE(RES), GATE(SLEEP)};
-    OsFramebuffer screen = p->api->Screen;
+    OsFramebuffer screen = p->api.Screen;
     if (screen.pixels) {
         size_t length = (size_t)screen.stride * screen.height * 4;
         if (((uintptr_t)screen.pixels & 4095) || (length & 4095))
@@ -251,63 +325,194 @@ static int setup(UserProcess *p, Params *params, unsigned char *code, char *cons
                           GATE(ERROR),
                           GATE(KEY)};
 #undef GATE
-    int argc = 0;
     size_t used = sizeof(*params);
-    while (argv && argv[argc]) {
-        size_t len = strlen(argv[argc]) + 1;
-        if (argc >= 512 || len > ARG_SPACE - used)
-            return -1;
-        memcpy((char *)params + used, argv[argc], len);
-        params->argv[argc++] = (void *)(PARAMS + used);
-        used += len;
+    int argc = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        char *const *src = pass ? env : argv;
+        char **dst = pass ? params->env : params->argv;
+        int i = 0;
+        while (src && src[i]) {
+            size_t len = strlen(src[i]) + 1;
+            if (i >= 512 || len > ARG_SPACE - used) return -4;
+            memcpy((char *)params + used, src[i], len);
+            dst[i++] = (void *)(PARAMS + used);
+            used += len;
+        }
+        if (!pass) argc = i;
     }
     return argc;
 }
 
-int UserRun(void *image, size_t size, const uint8_t *permissions, size_t entry, size_t stack,
-            char *const argv[], OsApi *api) {
-    if (!userEnabled || !api || entry >= size || permissions[entry / 4096] != 'X')
-        return -2;
-    UserProcess p = {.root = VmmCloneKernelMappings(), .api = api};
-    if (!p.root)
-        return -3;
-    p.depth = activeUser ? activeUser->depth + 1 : 1;
-    int result = -3;
-    stack = PAGE_ROUND(stack);
-    unsigned char *block = VmmAllocate(KSTACK + stack + ARG_SPACE + 4096);
-    if (!block)
-        goto done;
-    uintptr_t rsp0 = (uintptr_t)block + KSTACK;
-    Params *params = (void *)(rsp0 + stack);
-    unsigned char *code = (unsigned char *)params + ARG_SPACE;
-    if (!map(&p, TOP - stack, rsp0, stack, RW) || !map(&p, PARAMS, (uintptr_t)params, ARG_SPACE, RW) ||
-        !map(&p, GATES, (uintptr_t)code, 4096, VM_USER))
-        goto done;
-    for (size_t i = 0; i < size; i += 4096) {
-        char perm = permissions[i / 4096];
-        if (!perm)
-            continue;
-        uint64_t flags = perm == 'X' ? VM_USER : perm == 'W' ? RW : VM_USER | VM_NX;
-        if (!VmmMapPage(p.root, USER_IMAGE + i, (uintptr_t)image + i, flags))
-            goto done;
+static ProcessSlot *newSlot(int parent) {
+    for (unsigned i = 0; i < sizeof processes / sizeof *processes; ++i) {
+        if (processes[i].pid) continue;
+        for (;;) {
+            lastPid = lastPid == INT32_MAX ? 2 : lastPid + 1;
+            unsigned j = 0;
+            while (j < sizeof processes / sizeof *processes && processes[j].pid != lastPid) ++j;
+            if (j == sizeof processes / sizeof *processes) break;
+        }
+        processes[i] = (ProcessSlot){.pid = lastPid, .parent = parent};
+        return &processes[i];
     }
-    int argc = setup(&p, params, code, argv);
-    if (argc < 0)
-        goto done;
-    *(uint64_t *)(rsp0 + stack - 40) = GATES;
+    return NULL;
+}
+
+static void discard(UserProcess *p) {
+    if (!p) return;
+    FdCloseAll(p->files, 0);
+    VmmDestroy(p->root);
+    VmmFree(p->heap);
+    VmmFree(p->block);
+    VmmFree(p->image);
+    free(p->permissions);
+    free(p);
+}
+
+static int prepare(UserProcess *p, char *const argv[], char *const env[]) {
+    p->root = VmmCloneKernelMappings();
+    if (!p->root) return -3;
+    p->block = VmmAllocate(KSTACK + p->stack + ARG_SPACE + 4096);
+    if (!p->block) return -3;
+    uintptr_t rsp0 = (uintptr_t)p->block + KSTACK;
+    Params *params = (void *)(rsp0 + p->stack);
+    unsigned char *code = (unsigned char *)params + ARG_SPACE;
+    if (!map(p, TOP - p->stack, rsp0, p->stack, RW) ||
+        !map(p, PARAMS, (uintptr_t)params, ARG_SPACE, RW) ||
+        !map(p, GATES, (uintptr_t)code, 4096, VM_USER)) return -3;
+    for (size_t i = 0; i < p->size; i += 4096) {
+        char perm = p->permissions[i / 4096];
+        if (!perm) continue;
+        uint64_t flags = perm == 'X' ? VM_USER : perm == 'W' ? RW : VM_USER | VM_NX;
+        if (!VmmMapPage(p->root, USER_IMAGE+i, (uintptr_t)p->image+i, flags)) return -3;
+    }
+    p->argc = setup(p, params, code, argv, env);
+    if (p->argc < 0) return p->argc == -4 ? -4 : -3;
+    *(uint64_t *)(rsp0 + p->stack - 40) = GATES;
+    return 0;
+}
+
+static int run(UserProcess *p) {
+    ProcessSlot *slot = p->slot;
+    for (;;) {
+        ThreadSpace old = ThreadBind((ThreadSpace){p->root, (uintptr_t)p->block + KSTACK, p});
+        int rc = UserEnter(p->argc, PARAMS + offsetof(Params, argv), PARAMS, TOP - 40, USER_IMAGE + p->entry);
+        ThreadBind(old);
+        if (p->replacement) {
+            UserProcess *next = p->replacement;
+            next->slot = slot;
+            memcpy(next->files, p->files, sizeof p->files);
+            memset(p->files, 0, sizeof p->files);
+            FdCloseAll(next->files, 1);
+            discard(p);
+            p = next;
+            continue;
+        }
+        slot->status = p->fault ? p->fault : (rc & 255) << 8;
+        discard(p);
+        // The shell reaps orphans automatically. Retain live children until
+        // their own exit, and release already completed children immediately.
+        for (unsigned i = 0; i < sizeof processes / sizeof *processes; ++i) {
+            ProcessSlot *child = processes+i;
+            if (child->parent != slot->pid) continue;
+            if (child->exited) *child = (ProcessSlot){0};
+            else child->parent = 1;
+        }
+        if (slot->parent == 1) *slot = (ProcessSlot){0};
+        else slot->exited = 1;
+        return rc;
+    }
+}
+
+static void childMain(void *arg) {
+    run(arg);
+}
+
+static int forkProcess(UserProcess *p) {
+    UserProcess *child = HeapTryAlloc(sizeof *child);
+    if (!child) goto nomem;
+    *child = (UserProcess){.api = p->api, .depth = p->depth, .size = p->size,
+                           .stack = p->stack, .entry = p->entry};
+    child->image = VmmAllocate(p->size);
+    size_t pages = PAGE_ROUND(p->size) / 4096;
+    child->permissions = HeapTryAlloc(pages);
+    if (!child->image || !child->permissions) goto nomem;
+    memcpy(child->image, p->image, PAGE_ROUND(p->size));
+    memcpy(child->permissions, p->permissions, pages);
+    if (prepare(child, NULL, NULL)) goto nomem;
+    // Copy only the saved user context from the supervisor stack, never
+    // kernel continuations, shadow space or the parent's C call frames.
+    enum { FRAME = 512 + 8*8 + 2*8 };
+    memcpy(child->block + KSTACK - FRAME, p->block + KSTACK - FRAME,
+           FRAME + p->stack + ARG_SPACE);
+    child->argc = -1; // UserEnter resumes SYS_FORK with RAX=0
+    if (p->heap) {
+        child->heap = VmmAllocate(p->heapSize);
+        child->heapSize = p->heapSize;
+        if (!child->heap || !map(child, HEAP, (uintptr_t)child->heap, p->heapSize, RW)) goto nomem;
+        memcpy(child->heap, p->heap, PAGE_ROUND(p->heapSize));
+    }
+    FdCopy(child->files, p->files);
+    child->slot = newSlot(p->slot->pid);
+    if (!child->slot || ThreadCreate(childMain, child, KSTACK) < 0) {
+        if (child->slot) *child->slot = (ProcessSlot){0};
+        discard(child);
+        p->error = EAGAIN;
+        return -1;
+    }
+    return child->slot->pid;
+nomem:
+    discard(child);
+    p->error = ENOMEM;
+    return -1;
+}
+
+int UserRun(void *image, size_t size, uint8_t *permissions, size_t entry, size_t stack,
+            char *const argv[], OsApi *api) {
+    int valid = userEnabled && api && entry < size && permissions[entry / 4096] == 'X';
+    UserProcess *p = valid ? HeapTryAlloc(sizeof *p) : NULL;
+    if (!p) {
+        free(permissions);
+        VmmFree(image);
+        return valid ? -3 : -2;
+    }
+    UserProcess *caller = activeUser;
+    int replacing = caller && caller->loading;
+    *p = (UserProcess){.api = *api, .image = image, .permissions = permissions,
+                       .size = size, .entry = entry, .stack = PAGE_ROUND(stack),
+                       .depth = caller ? caller->depth + !replacing : 1};
+    int rc = prepare(p, argv, replacing ? caller->execEnv : NULL);
+    if (rc) {
+        discard(p);
+        return rc;
+    }
+    if (replacing) {
+        caller->replacement = p;
+        return 0;
+    }
+    if (caller) {
+        FdCopy(p->files, caller->files);
+        FdCloseAll(p->files, 1);
+    } else if (FdInit(p->files)) {
+        discard(p);
+        return -3;
+    }
+    ProcessSlot *slot = newSlot(caller ? caller->slot->pid : 1);
+    if (!slot) {
+        discard(p);
+        return -3;
+    }
+    p->slot = slot;
     KbdStream stream = {0};
-    KbdStream *parent = KbdSwitchStream(&stream);
-    ThreadSpace old = ThreadBind((ThreadSpace){p.root, rsp0, &p});
-    result = UserEnter(argc, PARAMS + offsetof(Params, argv), PARAMS, TOP - 40, USER_IMAGE + entry);
-    ThreadBind(old);
-    ConsoleResetAnsi();
-    KbdSwitchStream(parent);
-    for (int fd = 3; fd < OS_FD_LIMIT; ++fd)
-        if (p.owned[fd])
-            api->Files->Close(fd);
-    releaseHeap(&p);
-done:
-    VmmDestroy(p.root);
-    VmmFree(block);
-    return result;
+    // Only synchronous foreground launches can safely nest the global
+    // keyboard queue. A forked thread can outlive the foreground caller.
+    int foreground = ThreadCurrentId() == 0;
+    KbdStream *parent = foreground ? KbdSwitchStream(&stream) : NULL;
+    rc = run(p);
+    *slot = (ProcessSlot){0}; // synchronous shell/Spawn caller
+    if (foreground) {
+        ConsoleResetAnsi();
+        KbdSwitchStream(parent);
+    }
+    return rc;
 }

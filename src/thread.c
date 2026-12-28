@@ -1,5 +1,6 @@
 #include "user.h"
 #include "thread.h"
+#include "heap.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -23,6 +24,14 @@ typedef struct {
 
 static KThread gThreads[MAX_THREADS];
 static int     gCurrentThread = 0;
+static void *retiredStack;
+
+// A returning thread cannot free the stack it is still executing on.
+static void reapStack(void) {
+    void *stack = retiredStack;
+    retiredStack = NULL;
+    free(stack);
+}
 
 extern void SwitchContext(uint64_t **oldRsp, uint64_t *newRsp);
 
@@ -33,7 +42,9 @@ int ThreadCurrentId(void) {
 extern void ThreadStart(void);
 
 void ThreadTrampoline(ThreadEntryFn fn, void *arg) {
+    reapStack();
     fn(arg);
+    retiredStack = gThreads[gCurrentThread].stackBase;
     // If thread returns, mark unused and yield forever
     gThreads[gCurrentThread].state = THREAD_UNUSED;
     while (1) {
@@ -65,7 +76,7 @@ static int CreateThread(ThreadEntryFn entry, void *arg, size_t stackSize, void (
     }
     if (slot < 0) return -1;
 
-    uint8_t *stack = (uint8_t *)malloc(stackSize);
+    uint8_t *stack = (uint8_t *)HeapTryAlloc(stackSize);
     if (!stack) return -1;
 
     if (callback) arg = &gThreads[slot];
@@ -159,4 +170,5 @@ void ThreadYield(void) {
     if (flags & 512) __asm__ volatile("sti":::"memory");
 
     SwitchContext(&gThreads[prev].rsp, gThreads[next].rsp);
+    reapStack();
 }

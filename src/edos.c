@@ -46,7 +46,7 @@ int ExecEdosProgram(const uint8_t *raw, size_t size, char *const argv[], OsApi *
         memset(perm, 'W', pages);
         memset(perm, 'X', h->reserved / 4096);
         rc = UserRun(base, h->mem_size, perm, h->entry_offset, stackSize, argv, api);
-        free(perm);
+        return rc; // UserRun consumed the image and permissions.
     }
     VmmFree(base);
     return rc;

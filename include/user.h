@@ -13,7 +13,8 @@ typedef struct {
 void UserCpuInit(void);
 void UserActivate(ThreadSpace space);
 ThreadSpace ThreadBind(ThreadSpace space);
-int UserRun(void *image, size_t size, const uint8_t *permissions, size_t entry, size_t stack,
+// Consumes both image and permissions, even on failure.
+int UserRun(void *image, size_t size, uint8_t *permissions, size_t entry, size_t stack,
             char *const argv[], OsApi *api);
 void UserFault(unsigned vector, uint64_t error, uint64_t rip, uint64_t address);
 #endif
