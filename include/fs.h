@@ -54,6 +54,8 @@ BOOLEAN FsFinishWindows(void);
 BOOLEAN FsWriteStartupSectors(UINT64 lba, UINT32 count, const VOID *data);
 BOOLEAN FsBiosRead(unsigned index, UINT64 lba, UINT32 count, VOID *data);
 BOOLEAN FsGetVolumeLabel(CHAR8 label[12]);
+UINT64 FsBlocks(const FsDirEntry *entry);
+BOOLEAN FsVolumeSpace(unsigned drive, UINT32 *sectors, UINT32 *total, UINT32 *available);
 BOOLEAN FsGetSpace(unsigned drive, UINT32 *sectorsPerCluster, UINT32 *total, UINT32 *available);
 BOOLEAN FsResolvePath(const char *path, char out[256]);
 BOOLEAN FsIsCdPath(const char *path);

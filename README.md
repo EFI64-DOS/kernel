@@ -91,6 +91,15 @@ directory. A terminal switch changes the display and keyboard focus while
 the scheduler continues to run jobs on other terminals.
 The emulator, Java runtime and installer remain kernel components.
 
+## Devices and drive aliases
+
+[dev.c](src/dev.c) resolves virtual character devices for native programs.
+The descriptor layer handles I/O, duplicates and per-terminal routing.
+The path resolver translates `/mnt/D` through `/mnt/Z` for mounted drives
+after normalizing relative components. Native volume queries use the
+original cluster counts before DOS applies its 16-bit geometry conversion.
+See [device files](https://github.com/EFI64-DOS/system/blob/main/NATIVE_C.md#device-files).
+
 ## Process monitoring
 
 [proc.c](src/proc.c) serves snapshots of native processes across all

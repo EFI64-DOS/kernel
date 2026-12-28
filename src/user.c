@@ -19,6 +19,7 @@ enum { OS_WNOHANG=1, OS_WUNTRACED=2 };
 #include <errno.h>
 #include <stdlib.h>
 #include "proc.h"
+#include "dev.h"
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -330,6 +331,8 @@ int UserStartShell(void) {
 static int listNames(const char *path, char *out, unsigned capacity) {
     FsDirEntry dir;
     char full[256];
+    int node=DevLookup(path);
+    if (node) return DevList(node,out,capacity);
     if (ProcPath(path,full)) return ProcList(full,out,capacity);
     if (!FsResolvePath(path,full) || !FsFindPath((const CHAR8 *)full,&dir)) {
         errno=ENOENT;
@@ -339,14 +342,19 @@ static int listNames(const char *path, char *out, unsigned capacity) {
     FsDirEntry *entries=HeapTryAlloc(capacity*sizeof(*entries));
     if (!entries) { errno=ENOMEM; return -1; }
     unsigned count=FsListDir(&dir,entries,capacity);
-    int addProc=!strcmp(full,"C:/") && count<capacity;
-    for (unsigned i=0;addProc && i<count;i++) {
-        const CHAR8 *name=entries[i].LongName[0] ? entries[i].LongName : entries[i].Name;
-        if (!strcasecmp((const char *)name,"proc")) addProc=0;
-    }
-    if (addProc) {
-        memset(entries+count,0,sizeof(*entries));
-        strcpy((char *)entries[count++].Name,"proc");
+    if (!strcmp(full,"C:/")) {
+        const char *roots[]={"proc","dev","mnt"};
+        for (unsigned k=0;k<3 && count<capacity;k++) {
+            unsigned i=0;
+            for (;i<count;i++) {
+                const CHAR8 *name=entries[i].LongName[0] ? entries[i].LongName : entries[i].Name;
+                if (!strcasecmp((const char *)name,roots[k])) break;
+            }
+            if (i==count) {
+                memset(entries+count,0,sizeof(*entries));
+                strcpy((char *)entries[count++].Name,roots[k]);
+            }
+        }
     }
     for (unsigned i=0;i<count;i++) {
         const CHAR8 *name=entries[i].LongName[0] ? entries[i].LongName : entries[i].Name;
@@ -393,6 +401,15 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
         if (c && c<=1024 && stringOk(p,a,256) && VALID(b,c*256,1))
             return listNames((const char *)a,(char *)b,c);
         break;
+    case SYS_VOLUME: {
+        if (a<2 || a>=26 || a>=FsDriveCount()) return jobError(p,ENODEV);
+        if (!VALID(b,sizeof(OsVolumeSpace),1)) break;
+        UINT32 sectors,total,available;
+        if (!FsVolumeSpace(a,&sectors,&total,&available)) return jobError(p,EIO);
+        uint64_t bytes=(uint64_t)sectors*512;
+        *(OsVolumeSpace *)b=(OsVolumeSpace){bytes*total,bytes*available};
+        return 0;
+    }
     case SYS_GETCWD:
         if (c==256 && VALID(b,c,1)) return getcwd((char *)b,c) ? 0 : -1;
         break;
@@ -536,7 +553,8 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
     case SYS_RENAME:
     case SYS_TOUCH: {
         if (!stringOk(p,a,256) || (op == SYS_RENAME && !stringOk(p,b,256))) break;
-        if (ProcPath((char *)a,NULL) || (op==SYS_RENAME && ProcPath((char *)b,NULL)))
+        if (DevLookup((char *)a) || ProcPath((char *)a,NULL) ||
+            (op==SYS_RENAME && (DevLookup((char *)b) || ProcPath((char *)b,NULL))))
             return jobError(p,EROFS);
         char path[256], dest[256];
         FsDirEntry entry;

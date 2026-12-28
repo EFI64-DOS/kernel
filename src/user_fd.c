@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "user_fd.h"
 #include "user.h"
+#include "dev.h"
+#include "tty.h"
 #include "heap.h"
 #include "keyboard.h"
 #include "thread.h"
@@ -67,9 +69,15 @@ static int drop(UserFd *slot) {
     return rc;
 }
 
+// Negative handles below -1 encode device nodes. -1 belongs to pipes.
+static int device(int h) {
+    if (h>=0 && h<=2) return TtyCurrent()+1;
+    return h<-1 ? -1-h : DEV_NONE;
+}
+
 int FdIsConsole(UserFd *table,int fd) {
-    return fd>=0 && fd<OS_FD_LIMIT && table[fd].file &&
-        !table[fd].file->pipe && (unsigned)table[fd].file->handle<3;
+    if (fd<0 || fd>=OS_FD_LIMIT || !table[fd].file) return 0;
+    return device(table[fd].file->handle)==(int)TtyCurrent()+1;
 }
 
 int FdInit(UserFd *table) {
@@ -161,9 +169,13 @@ intptr_t FdCall(const OsApi *api, UserFd *table, uintptr_t op, uintptr_t a, uint
         int fd = vacant(table, 0);
         if (fd < 0)
             return -1;
-        // Noninteractive hush redirects background stdin to /dev/null.
-        if (!strcmp((const char *)a, "/dev/null"))
-            return install(table + fd, -2, b, NULL, NULL) ? fail(ENOMEM) : fd;
+        int node=api->Spawn ? DevLookup((const char *)a) : DEV_NONE;
+        if (node) {
+            if (node==DEV_MISSING) return fail(ENOENT);
+            if (node==DEV_DIR || node==MNT_DIR) return fail(EISDIR);
+            if ((b & (O_CREAT|O_EXCL))==(O_CREAT|O_EXCL)) return fail(EEXIST);
+            return install(table+fd,-1-node,b,NULL,NULL) ? fail(ENOMEM) : fd;
+        }
         int h = api->Files->Open((char *)a, b, 0666);
         if (h < 0)
             return -1;
@@ -177,6 +189,7 @@ intptr_t FdCall(const OsApi *api, UserFd *table, uintptr_t op, uintptr_t a, uint
         return fail(EBADF);
     Description *d = table[a].file;
     int h = d->handle;
+    int node=device(h);
     switch (op) {
     case SYS_CLOSE:
         return drop(table + a);
@@ -220,6 +233,7 @@ intptr_t FdCall(const OsApi *api, UserFd *table, uintptr_t op, uintptr_t a, uint
     case SYS_FSTAT:
         if (h >= 3)
             return d->backend->Fstat(h, (void *)b);
+        if (node) return DevStat(node,(struct stat *)b);
         memset((void *)b, 0, sizeof(struct stat));
         ((struct stat *)b)->st_mode = d->pipe ? S_IFIFO : S_IFCHR;
         return 0;
@@ -237,8 +251,20 @@ intptr_t FdCall(const OsApi *api, UserFd *table, uintptr_t op, uintptr_t a, uint
             return 0;
         if (d->pipe)
             return pipeIO(d, (void *)b, c, writing);
-        if (h == -2) return writing ? c : 0;
-        if (writing && h < 3) {
+        if (node>=DEV_NULL) {
+            if (writing) return c;
+            if (node==DEV_NULL) return 0;
+            if (node==DEV_ZERO) { memset((void *)b,0,c); return c; }
+            return DevRandom((void *)b,c);
+        }
+        if (writing && node) {
+            unsigned previous=TtyCurrent();
+            if (node!=(int)previous+1) {
+                if (!ConsoleAllocate(node-1)) return fail(ENOMEM);
+                TtyBind(node-1);
+            }
+            // Console output does not yield. Restore the caller's backing
+            // buffer before returning, without changing keyboard focus.
             char text[128];
             for (size_t pos = 0; pos < c;) {
                 size_t n = 0;
@@ -252,6 +278,7 @@ intptr_t FdCall(const OsApi *api, UserFd *table, uintptr_t op, uintptr_t a, uint
                 if (n)
                     api->Print(text);
             }
+            TtyBind(previous);
             return c;
         }
         if (writing) {
@@ -259,7 +286,9 @@ intptr_t FdCall(const OsApi *api, UserFd *table, uintptr_t op, uintptr_t a, uint
                 return -1;
             return d->backend->Write(h, (void *)b, c);
         }
-        if (h == 0) {
+        if (node) {
+            // Do not consume another session's input or steal its focus.
+            if (node!=(int)TtyCurrent()+1) return fail(EIO);
             CHAR8 ch;
             if (op!=SYS_READLINE && UserConsoleRead()) return fail(EINTR);
             if (d->flags & O_NONBLOCK) {

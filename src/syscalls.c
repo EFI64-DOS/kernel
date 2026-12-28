@@ -1,4 +1,6 @@
 #include "proc.h"
+#include "dev.h"
+#include <strings.h>
 #include "iso9660.h"
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -54,7 +56,7 @@ void FsThreadInit(int dest,int source) {
 #define PROT_EXEC  0x4
 #define MAP_FAILED ((void *)-1)
 
-int FsPathDrive(const char *path) {
+static int baseDrive(const char *path) {
     if (!path) return -1;
     if (*path && path[1] == ':') {
         char d = path[0];
@@ -71,8 +73,8 @@ BOOLEAN FsIsCdPath(const char *path) {
 }
 
 // Normalize once, without permitting .. to escape a drive root.
-BOOLEAN FsResolvePath(const char *path, char out[256]) {
-    int drive = FsPathDrive(path);
+static BOOLEAN normalizePath(const char *path, char out[256]) {
+    int drive = baseDrive(path);
     if (drive < 2 || (unsigned)drive >= FsDriveCount()) return FALSE;
     if (*path && path[1] == ':') path += 2;
     out[0] = 'A' + drive;
@@ -103,6 +105,26 @@ BOOLEAN FsResolvePath(const char *path, char out[256]) {
     out[len] = 0;
     return TRUE;
 }
+// Keep the logical /mnt/D spelling for shell cwd and .. traversal. Only
+// translate at the volume boundary so all backends see the same DOS path.
+BOOLEAN FsResolvePath(const char *path,char out[256]) {
+    if (!normalizePath(path,out)) return FALSE;
+    if (strncasecmp(out,"C:/mnt/",7)) return TRUE;
+    char letter=out[7];
+    if (letter>='a' && letter<='z') letter-='a'-'A';
+    if (letter<'D' || letter>'Z' || (unsigned)(letter-'A')>=FsDriveCount() ||
+        (out[8] && out[8]!='/')) return FALSE;
+    out[0]=letter;
+    if (!out[8]) out[3]=0;
+    else memmove(out+2,out+8,strlen(out+8)+1);
+    return TRUE;
+}
+
+int FsPathDrive(const char *path) {
+    char full[256];
+    return FsResolvePath(path,full) ? full[0]-'A' : -1;
+}
+
 volatile BOOLEAN    gInEmu2       = FALSE;
 
 typedef struct AllocHeader {
@@ -443,6 +465,9 @@ int open(const char *name, int flags, ...) {
 
     BOOLEAN wantWrite = ((flags & O_WRONLY) || (flags & O_RDWR) || (flags & O_CREAT) || (flags & O_TRUNC)) ? TRUE : FALSE;
     char full[256];
+    // Native device opens are handled by FdCall. Never fall through to
+    // disk for a kernel open in a virtual directory.
+    if (DevLookup(name)) { errno=wantWrite ? EROFS : ENOENT; return -1; }
     if (ProcPath(name,full)) {
         if (wantWrite) { errno=EROFS; return -1; }
         char data[PROC_BUFSIZE];
@@ -833,6 +858,8 @@ int stat(const char *file, struct stat *st) {
     }
     memset(st, 0, sizeof(struct stat));
 
+    int node=DevLookup(file);
+    if (node) return DevStat(node,st);
     char proc[256];
     if (ProcPath(file,proc)) {
         char data[PROC_BUFSIZE];
@@ -845,6 +872,7 @@ int stat(const char *file, struct stat *st) {
     }
     // Root directory ("/", "\\", or "") is always a valid directory
     if (file[0] == '\0' || strcmp(file, "/") == 0 || strcmp(file, "\\") == 0) {
+        st->st_dev=FsPathDrive(file);
         st->st_mode    = S_IFDIR | 0755;
         st->st_size    = 0;
         st->st_blksize = 512;
@@ -858,12 +886,13 @@ int stat(const char *file, struct stat *st) {
         return -1;
     }
 
+    st->st_dev = entry.Drive;
     st->st_mode = entry.IsDirectory ? (S_IFDIR | 0755) :
                   (S_IFREG | ((entry.Attributes & 0x01) ? 0444 : 0666));
     st->st_size    = entry.IsDirectory ? 0 : (off_t)entry.FileSize;
     st->st_mtime   = FsIsEfs(entry.Drive) ? (time_t)entry.EfsModified : FatEntryWriteTime(&entry);
     st->st_blksize = 512;
-    st->st_blocks  = (entry.FileSize + 511) / 512;
+    st->st_blocks  = FsBlocks(&entry);
     return 0;
 }
 
@@ -874,7 +903,7 @@ const OsFileApi NativeFiles = {
 };
 
 int chmod(const char *path, mode_t mode) {
-    if (ProcPath(path,NULL) || FsIsCdPath(path)) { errno = EROFS; return -1; }
+    if (DevLookup(path) || ProcPath(path,NULL) || FsIsCdPath(path)) { errno = EROFS; return -1; }
     if (!path) { errno = EINVAL; return -1; }
     if (!FsSetAttributes((const CHAR8 *)path, 1,
                            (mode & (S_IWUSR | S_IWGRP | S_IWOTH)) == 0)) {
@@ -1030,7 +1059,7 @@ int _getpid(void)           { return getpid(); }
 
 int link(const char *old, const char *new)  { (void)old; (void)new; errno = EMLINK; return -1; }
 int unlink(const char *name) {
-    if (ProcPath(name,NULL) || FsIsCdPath(name)) { errno = EROFS; return -1; }
+    if (DevLookup(name) || ProcPath(name,NULL) || FsIsCdPath(name)) { errno = EROFS; return -1; }
     if (!name || !*name) {
         errno = EINVAL;
         return -1;
@@ -1142,7 +1171,7 @@ int ftruncate(int fd, off_t length) {
 }
 
 int mkdir(const char *path, mode_t mode) {
-    if (ProcPath(path,NULL) || FsIsCdPath(path)) { errno = EROFS; return -1; }
+    if (DevLookup(path) || ProcPath(path,NULL) || FsIsCdPath(path)) { errno = EROFS; return -1; }
     (void)mode;
     if (!path) {
         errno = EINVAL;
@@ -1154,7 +1183,7 @@ int mkdir(const char *path, mode_t mode) {
 }
 
 int rmdir(const char *path) {
-    if (ProcPath(path,NULL) || FsIsCdPath(path)) { errno = EROFS; return -1; }
+    if (DevLookup(path) || ProcPath(path,NULL) || FsIsCdPath(path)) { errno = EROFS; return -1; }
     if (!path) {
         errno = EINVAL;
         return -1;
@@ -1206,6 +1235,13 @@ int chdir(const char *path) {
     char target[256];
     FsDirEntry entry;
     if (!FsResolvePath(path, target)) { errno = ENOENT; return -1; }
+    int node=DevLookup(target);
+    if (node) {
+        if (DevList(node,NULL,0)<0) return -1;
+        currentDrive=2;
+        strcpy(gCwd,target+2);
+        return 0;
+    }
     if (ProcPath(target,NULL)) {
         if (ProcList(target,NULL,0)<0) return -1;
         currentDrive=2;
@@ -1218,6 +1254,15 @@ int chdir(const char *path) {
         errno = ENOENT;
         return -1;
     }
+    char logical[256];
+    if (!normalizePath(path,logical)) { errno=ENOENT; return -1; }
+    if (target[0]!='C' && logical[0]=='C') {
+        logical[7]=target[0];
+        currentDrive=2;
+        strcpy(gCwd,logical+2);
+        strcpy(driveDirs[target[0]-'A'],target);
+        return 0;
+    }
     currentDrive = target[0] - 'A';
     strcpy(gCwd, currentDrive == 2 ? target + 2 : target);
     return 0;
@@ -1228,7 +1273,7 @@ int rename(const char *oldpath, const char *newpath) {
         errno = EINVAL;
         return -1;
     }
-    if (ProcPath(oldpath,NULL) || ProcPath(newpath,NULL) || FsIsCdPath(oldpath) || FsIsCdPath(newpath)) {
+    if (DevLookup(oldpath) || ProcPath(oldpath,NULL) || DevLookup(newpath) || ProcPath(newpath,NULL) || FsIsCdPath(oldpath) || FsIsCdPath(newpath)) {
         errno = EROFS;
         return -1;
     }

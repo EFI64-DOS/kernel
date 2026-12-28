@@ -1216,7 +1216,29 @@ BOOLEAN FsGetVolumeLabel(CHAR8 label[12]) {
 
 // Count free clusters in sector-aligned chunks. 3072 bytes hold an
 // integral number of entries for all three FAT formats.
-BOOLEAN FsGetSpace(unsigned drive, UINT32 *sectors, UINT32 *total, UINT32 *available) {
+// st_blocks uses 512-byte units. EFS tracks allocated extents explicitly.
+UINT64 FsBlocks(const FsDirEntry *entry) {
+    if (entry->IsCd) return ((UINT64)entry->FileSize+2047)/2048*4;
+    if (!SelectVolume(entry->Drive)) return 0;
+    if (volume->efs) {
+        EfsInode inode;
+        if (efs_stat(volume->efs,entry->EfsPath,&inode)) return 0;
+        return inode.allocated_blocks*8;
+    }
+    UINT32 sectors=volume->SectorsPerClust;
+    if (entry->IsDirectory) {
+        UINT32 c=entry->FirstCluster, n=0;
+        while (c>=2 && c<volume->TotalClusters+2 && !IsEoc(c) && n<volume->TotalClusters) {
+            n++;
+            c=ReadNextCluster(c);
+        }
+        return (UINT64)n*sectors;
+    }
+    UINT32 unit=sectors*512;
+    return ((UINT64)entry->FileSize+unit-1)/unit*sectors;
+}
+
+BOOLEAN FsVolumeSpace(unsigned drive, UINT32 *sectors, UINT32 *total, UINT32 *available) {
     if (IsoBlocks() && drive == 2 + volumeCount) {
         *sectors = 4;
         *total = IsoBlocks();
@@ -1248,6 +1270,11 @@ BOOLEAN FsGetSpace(unsigned drive, UINT32 *sectors, UINT32 *total, UINT32 *avail
             }
         }
     }
+    return TRUE;
+}
+
+BOOLEAN FsGetSpace(unsigned drive, UINT32 *sectors, UINT32 *total, UINT32 *available) {
+    if (!FsVolumeSpace(drive,sectors,total,available)) return FALSE;
     // DOS exposes 16-bit cluster counts. Group large volumes into larger
     // allocation units for the free-space query.
     while (*total > 65535 && *sectors <= 16384) {
