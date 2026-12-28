@@ -47,6 +47,7 @@ void ThreadTrampoline(ThreadEntryFn fn, void *arg) {
     if (fn != InterruptWorker) __asm__ volatile("sti" ::: "memory");
     reapStack();
     fn(arg);
+    FsThreadDrop(gCurrentThread);
     retiredStack = gThreads[gCurrentThread].stackBase;
     // If thread returns, mark unused and yield forever
     gThreads[gCurrentThread].state = THREAD_UNUSED;
@@ -116,6 +117,7 @@ int ThreadCreateTerminal(ThreadEntryFn entry, unsigned tty) {
     int slot = CreateThread(entry,(void *)(uintptr_t)tty,512*1024,NULL);
     if (slot >= 0) {
         gThreads[slot].tty = tty;
+        FsThreadDrop(slot);
         FsThreadInit(slot,-1);
     }
     return slot;
@@ -159,10 +161,21 @@ ThreadSpace ThreadBind(ThreadSpace space) {
     return old;
 }
 
+void ThreadAttachTty(unsigned tty) {
+    gThreads[gCurrentThread].tty=tty;
+    TtyBind(tty);
+}
+
+unsigned ThreadCount(void) {
+    unsigned n=0;
+    for (int i=0;i<MAX_THREADS;i++) n+=gThreads[i].state!=THREAD_UNUSED;
+    return n;
+}
+
 // The PIT runs at 250 Hz. Only calls from a saved CPL3 IRQ frame count.
 void ThreadUserTick(void) {
     KThread *thread = &gThreads[gCurrentThread];
-    if (++thread->sliceTicks >= 2) ThreadYield();
+    if (++thread->sliceTicks >= UserQuantum()) ThreadYield();
 }
 
 void ThreadYield(void) {

@@ -25,7 +25,7 @@ int scandir(const char *path, struct dirent ***list,
             int (*filter)(const struct dirent *),
             int (*compare)(const struct dirent **, const struct dirent **));
 
-// Avian keeps an opaque handle and consumes only the entry name.
+// The caller keeps an opaque handle and consumes only the entry name.
 void *kernel_opendir(const char *name);
 const char *kernel_readdir_name(void *dirp);
 int kernel_closedir(void *dirp);

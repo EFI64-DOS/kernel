@@ -125,7 +125,7 @@ static void wait_for_key(void)
     while (!KbdTryGetChar(&key)) __asm__ __volatile__("pause");
 }
 
-void X64ExceptionDispatch(uint64_t vector, uint64_t *frame)
+void X64ExceptionDispatch(uint64_t vector, uint64_t *frame,const void *fx)
 {
     if (vector == 32) {
         KbdTimerInterrupt();
@@ -136,7 +136,7 @@ void X64ExceptionDispatch(uint64_t vector, uint64_t *frame)
         if ((frame[2] & 3) == 3) {
             __asm__ volatile("sti" ::: "memory");
             ThreadUserTick();
-            UserTimer(frame);
+            UserTimer(frame,fx);
             __asm__ volatile("cli" ::: "memory");
         }
         return;

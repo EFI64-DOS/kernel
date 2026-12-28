@@ -53,8 +53,16 @@ void UserCpuInit(void) {
 }
 
 // Single CPU. Scheduler and process binding call this with interrupts masked.
+void UserLoadTls(void) {
+    uint64_t fs=0,gs=0;
+    if (activeUser) UserTls(&fs,&gs);
+    wrmsr(0xc0000100,fs);
+    wrmsr(0xc0000101,gs);
+}
+
 void UserActivate(ThreadSpace space) {
     activeUser = space.process;
+    if (userEnabled) UserLoadTls();
     syscallTop = tss.rsp[0] = space.rsp0;
     VmmSwitch(space.pml4_phys);
 }

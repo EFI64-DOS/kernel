@@ -651,6 +651,74 @@ static uint64_t EfsTime(void *ctx) {
     return t < 0 ? 0 : (uint64_t)t;
 }
 
+// Private EFS instance with no disk device or cache writeback. Keep /tmp
+// in its namespace so open descriptors retain their canonical DOS paths.
+enum { TMP_BLOCKS = 4096, TMP_INODES = 512 };
+static Efs *tmpfs;
+_Static_assert(TMP_BLOCKS <= EFS_BLOCK_SIZE * 8 && TMP_BLOCKS % 8 == 0, "tmpfs requires one bitmap block");
+static unsigned char *tmpPages[TMP_BLOCKS];
+
+static int TmpRead(void *ctx, uint64_t block, void *data) {
+    (void)ctx;
+    if (block >= TMP_BLOCKS) return -1;
+    if (tmpPages[block]) memcpy(data, tmpPages[block], EFS_BLOCK_SIZE);
+    else memset(data, 0, EFS_BLOCK_SIZE);
+    return 0;
+}
+
+static int TmpWrite(void *ctx, uint64_t block, const void *data) {
+    (void)ctx;
+    if (block >= TMP_BLOCKS) return -1;
+    unsigned char *page = tmpPages[block];
+    if (!page) {
+        page = HeapTryAlloc(EFS_BLOCK_SIZE);
+        if (!page) return -1;
+        tmpPages[block] = page;
+    } else if (tmpfs && block == efs_info(tmpfs)->bitmap_start_blk) {
+        // One bitmap block covers the whole mount. Return released blocks
+        // to the heap on unlink and truncate, including indirect extents.
+        const unsigned char *bits = data;
+        for (unsigned i = 0; i < TMP_BLOCKS / 8; ++i) {
+            unsigned released = page[i] & ~bits[i];
+            while (released) {
+                unsigned b = i * 8 + __builtin_ctz(released);
+                free(tmpPages[b]);
+                tmpPages[b] = NULL;
+                released &= released - 1;
+            }
+        }
+    }
+    memcpy(page, data, EFS_BLOCK_SIZE);
+    return 0;
+}
+
+static BOOLEAN MountTmp(void) {
+    if (tmpfs) return TRUE;
+    EfsDevice dev = {NULL, TMP_BLOCKS, TmpRead, TmpWrite, EfsTime};
+    if (efs_format(&dev, TMP_INODES) || efs_mount(&tmpfs, &dev) ||
+        efs_create_as(tmpfs, "/tmp", EFS_DIR, 0, 0, 0777)) {
+        efs_unmount(tmpfs);
+        tmpfs = NULL;
+        for (unsigned i = 0; i < TMP_BLOCKS; ++i) {
+            free(tmpPages[i]);
+            tmpPages[i] = NULL;
+        }
+        return FALSE;
+    }
+    efs_dos_lookup(tmpfs);
+    FsSerialPrintf("tmpfs mounted on C:/tmp (%u KiB limit)\n", TMP_BLOCKS * 4);
+    return TRUE;
+}
+
+BOOLEAN FsTmpPath(unsigned drive, const char *path) {
+    return drive == 2 && !strncasecmp(path, "/tmp", 4) && (!path[4] || path[4] == '/');
+}
+
+// Caller selects the volume first. Paths have already been normalized.
+static Efs *PathFs(const char *path) {
+    return FsTmpPath(2 + (volume - volumes), path) ? tmpfs : volume->efs;
+}
+
 static void MountVolume(unsigned disk, UINT64 foundLba, UINT64 limit) {
     if (volumeCount >= 24 || !limit) return;
     for (unsigned i = 0; i < volumeCount; ++i)
@@ -1018,6 +1086,11 @@ BOOLEAN FsMount(BOOLEAN cdBoot, UINT32 volumeId) {
         FsSerialPrintf("Invalid EFI95 store or changed base FAT. C: unavailable.\n");
         volumeCount = 0;
     }
+    if (volumeCount && !MountTmp()) {
+        FsSerialPrintf("Cannot mount tmpfs\n");
+        volumeCount = 0;
+        return FALSE;
+    }
     MountOsr();
     return volumeCount != 0;
 }
@@ -1192,9 +1265,10 @@ BOOLEAN FsGetVolumeLabel(CHAR8 label[12]) {
 UINT64 FsBlocks(const FsDirEntry *entry) {
     if (entry->IsCd) return ((UINT64)entry->FileSize+2047)/2048*4;
     if (!SelectVolume(entry->Drive)) return 0;
-    if (volume->efs) {
+    Efs *fs = PathFs(entry->EfsPath);
+    if (fs) {
         EfsInode inode;
-        if (efs_stat(volume->efs,entry->EfsPath,&inode)) return 0;
+        if (efs_stat(fs,entry->EfsPath,&inode)) return 0;
         return inode.allocated_blocks*8;
     }
     UINT32 sectors=volume->SectorsPerClust;
@@ -1211,7 +1285,11 @@ UINT64 FsBlocks(const FsDirEntry *entry) {
 }
 
 BOOLEAN FsVolumeSpace(unsigned drive, UINT32 *sectors, UINT32 *total, UINT32 *available) {
-    if (IsoBlocks() && drive == 2 + volumeCount) {
+    if (drive == OS_TMPFS_DEV && tmpfs) {
+        *sectors = EFS_BLOCK_SIZE / 512;
+        *total = TMP_BLOCKS;
+        if (available) *available = efs_info(tmpfs)->free_blocks;
+    } else if (IsoBlocks() && drive == 2 + volumeCount) {
         *sectors = 4;
         *total = IsoBlocks();
         if (available) *available = 0;
@@ -1300,7 +1378,8 @@ static UINT32 ParseDirSector(
     UINT32 MaxEntries,
     UINT32 count,
     LfnState *lfnState,
-    BOOLEAN *OutDone
+    BOOLEAN *OutDone,
+    BOOLEAN hideTmp
 ) {
     const FatDirItem *items = (const FatDirItem *) sector;
     for (UINT32 i = 0; i < 16 && count < MaxEntries; i++) {
@@ -1323,6 +1402,7 @@ static UINT32 ParseDirSector(
             continue;
         }
         FsDirEntry *dst = &OutEntries[count++];
+        memset(dst, 0, sizeof(*dst));
         dst->Drive = 2 + (volume - volumes);
         dst->IsCd = FALSE;
         dst->DirEntryLba    = sectorLba;
@@ -1338,6 +1418,10 @@ static UINT32 ParseDirSector(
             strcpy((char *) dst->LongName, (const char *) dst->Name);
         }
         LfnReset(lfnState);
+        if (hideTmp && !strcasecmp((char *)dst->LongName,"tmp")) {
+            --count;
+            continue;
+        }
         dst->Attributes = items[i].Attr;
         dst->FileSize = items[i].FileSize;
         dst->WriteTime = items[i].WrtTime;
@@ -1354,12 +1438,13 @@ static UINT32 ParseDirSector(
 
 static BOOLEAN EfsEntry(const char *path, FsDirEntry *out) {
     EfsInode inode;
-    if (efs_stat(volume->efs, path, &inode) || inode.size_bytes > UINT32_MAX) return FALSE;
+    Efs *fs = PathFs(path);
+    if (efs_stat(fs, path, &inode) || inode.size_bytes > UINT32_MAX) return FALSE;
     memset(out, 0, sizeof(*out));
     out->Drive = 2 + (volume - volumes);
     out->IsDirectory = inode.mode == EFS_DIR;
     out->Attributes = out->IsDirectory ? 0x10 : 0x20;
-    if (volume->disk == CD_DISK) out->Attributes |= 1;
+    if (fs != tmpfs && volume->disk == CD_DISK) out->Attributes |= 1;
     out->FileSize = out->IsDirectory ? 0 : (UINT32)inode.size_bytes;
     out->uid=inode.uid;
     out->gid=inode.gid;
@@ -1367,7 +1452,7 @@ static BOOLEAN EfsEntry(const char *path, FsDirEntry *out) {
     const char *dot=strrchr(path,'.');
     // Before EFS_PERMISSIONS, zero reserved fields meant a DOS image.
     out->permissions=inode.flags&EFS_PERMISSIONS ? inode.permissions :
-        !strcasecmp(path,"/tmp") ? 0777 : !strcasecmp(path,"/etc/passwd") ? 0600 :
+        !strcasecmp(path,"/etc/passwd") ? 0600 :
         out->IsDirectory || (dot && !strcasecmp(dot,".exe")) ? 0755 : 0644;
     out->EfsModified = inode.modified_ts;
     strcpy(out->EfsPath, path);
@@ -1382,11 +1467,16 @@ UINT32 FsListDir(const FsDirEntry *dir, FsDirEntry *OutEntries, UINT32 MaxEntrie
     if (!dir || !dir->IsDirectory || !OutEntries) return 0;
     if (dir->IsCd) return IsoList(dir, OutEntries, MaxEntries);
     if (!SelectVolume(dir->Drive)) return 0;
-    if (volume->efs) {
+    Efs *fs = PathFs(dir->EfsPath);
+    BOOLEAN root = dir->Drive == 2 && !strcmp((char *)dir->Name, "/");
+    UINT32 count = 0;
+    if (root && MaxEntries && EfsEntry("/tmp", OutEntries)) ++count;
+    if (fs) {
         uint64_t cursor = 0;
         EfsDirEntry item;
-        UINT32 n = 0;
-        while (n < MaxEntries && efs_readdir(volume->efs, dir->EfsPath, &cursor, &item) > 0) {
+        UINT32 n = count;
+        while (n < MaxEntries && efs_readdir(fs, dir->EfsPath, &cursor, &item) > 0) {
+            if (root && !strcasecmp(item.name, "tmp")) continue;
             char path[256];
             int len = snprintf(path, sizeof(path), "%s%s%s", dir->EfsPath,
                                dir->EfsPath[1] ? "/" : "", item.name);
@@ -1396,7 +1486,6 @@ UINT32 FsListDir(const FsDirEntry *dir, FsDirEntry *OutEntries, UINT32 MaxEntrie
     }
     UINT32 DirCluster = dir->FirstCluster;
     if (volume->FatType == FAT_TYPE_NONE || !OutEntries || MaxEntries == 0) return 0;
-    UINT32 count = 0;
     BOOLEAN done = FALSE;
     LfnState lfnState;
     LfnReset(&lfnState);
@@ -1404,7 +1493,7 @@ UINT32 FsListDir(const FsDirEntry *dir, FsDirEntry *OutEntries, UINT32 MaxEntrie
         for (UINT32 s = 0; s < volume->RootDirSectors && count < MaxEntries && !done; s++) {
             UINT64 lba = volume->PartStartLba + volume->RootDirStartLba + s;
             if (!ReadGuestSectors(lba, 1, gSectorBuf)) break;
-            count = ParseDirSector(gSectorBuf, lba, OutEntries, MaxEntries, count, &lfnState, &done);
+            count = ParseDirSector(gSectorBuf, lba, OutEntries, MaxEntries, count, &lfnState, &done, root);
         }
         return count;
     }
@@ -1415,7 +1504,7 @@ UINT32 FsListDir(const FsDirEntry *dir, FsDirEntry *OutEntries, UINT32 MaxEntrie
         for (UINT32 s = 0; s < volume->SectorsPerClust && count < MaxEntries && !done; s++) {
             UINT64 lba = volume->PartStartLba + firstLba + s;
             if (!ReadGuestSectors(lba, 1, gSectorBuf)) return count;
-            count = ParseDirSector(gSectorBuf, lba, OutEntries, MaxEntries, count, &lfnState, &done);
+            count = ParseDirSector(gSectorBuf, lba, OutEntries, MaxEntries, count, &lfnState, &done, root);
         }
         cluster = ReadNextCluster(cluster);
     }
@@ -1432,7 +1521,7 @@ static BOOLEAN FindEntryInDir(UINT32 dirCluster, const CHAR8 *name, FsDirEntry *
         for (UINT32 s = 0; s < volume->RootDirSectors && !done; s++) {
             UINT64 lba = volume->PartStartLba + volume->RootDirStartLba + s;
             if (!ReadGuestSectors(lba, 1, gSectorBuf)) return FALSE;
-            UINT32 count = ParseDirSector(gSectorBuf, lba, entries, 16, 0, &lfnState, &done);
+            UINT32 count = ParseDirSector(gSectorBuf, lba, entries, 16, 0, &lfnState, &done, FALSE);
             for (UINT32 i = 0; i < count; i++) {
                 if (NameEqualsIgnoreCase(entries[i].Name, name) ||
                     NameEqualsIgnoreCase(entries[i].LongName, name)) {
@@ -1450,7 +1539,7 @@ static BOOLEAN FindEntryInDir(UINT32 dirCluster, const CHAR8 *name, FsDirEntry *
         for (UINT32 s = 0; s < volume->SectorsPerClust && !done; s++) {
             UINT64 lba = volume->PartStartLba + firstLba + s;
             if (!ReadGuestSectors(lba, 1, gSectorBuf)) return FALSE;
-            UINT32 count = ParseDirSector(gSectorBuf, lba, entries, 16, 0, &lfnState, &done);
+            UINT32 count = ParseDirSector(gSectorBuf, lba, entries, 16, 0, &lfnState, &done, FALSE);
             for (UINT32 i = 0; i < count; i++) {
                 if (NameEqualsIgnoreCase(entries[i].Name, name) ||
                     NameEqualsIgnoreCase(entries[i].LongName, name)) {
@@ -1469,7 +1558,7 @@ BOOLEAN FsFindPath(const CHAR8 *Path, FsDirEntry *OutEntry) {
     if (!OutEntry || !FsResolvePath((const char *)Path, resolved)) return FALSE;
     unsigned drive = resolved[0] - 'A';
     if (!SelectVolume(drive)) return IsoFind(resolved + 3, OutEntry);
-    if (volume->efs) return EfsEntry(resolved + 2, OutEntry);
+    if (PathFs(resolved + 2)) return EfsEntry(resolved + 2, OutEntry);
     if (volume->FatType == FAT_TYPE_NONE) return FALSE;
     const CHAR8 *normalized = (const CHAR8 *)resolved + 2;
     if (!resolved[3]) {
@@ -1529,9 +1618,10 @@ BOOLEAN FsFindPath(const CHAR8 *Path, FsDirEntry *OutEntry) {
 UINT32 FsReadFile(const FsDirEntry *Entry, VOID *Buffer, UINT32 MaxBytes) {
     if (Entry && Entry->IsCd && Buffer) return IsoRead(Entry, 0, Buffer, MaxBytes);
     if (!Entry || !SelectVolume(Entry->Drive)) return 0;
-    if (volume->efs) {
+    Efs *fs = PathFs(Entry->EfsPath);
+    if (fs) {
         size_t got;
-        return efs_read(volume->efs, Entry->EfsPath, 0, Buffer, MaxBytes, &got) ? 0 : (UINT32)got;
+        return efs_read(fs, Entry->EfsPath, 0, Buffer, MaxBytes, &got) ? 0 : (UINT32)got;
     }
     if (volume->FatType == FAT_TYPE_NONE || Entry->IsDirectory || !Buffer || MaxBytes == 0) return 0;
     UINT32 toRead = (Entry->FileSize < MaxBytes) ? Entry->FileSize : MaxBytes;
@@ -1786,8 +1876,9 @@ BOOLEAN FsCreateMode(const CHAR8 *Path, BOOLEAN IsDirectory, FsDirEntry *OutEntr
 
     char resolved[256];
     if (!FsResolvePath((const char *)Path, resolved) || !SelectVolume(resolved[0]-'A')) return FALSE;
-    if (volume->efs) {
-        if (efs_create_as(volume->efs,resolved+2,IsDirectory ? EFS_DIR : EFS_FILE,UserUid(),UserGid(),mode&0777)) return FALSE;
+    Efs *fs = PathFs(resolved + 2);
+    if (fs) {
+        if (efs_create_as(fs,resolved+2,IsDirectory ? EFS_DIR : EFS_FILE,UserUid(),UserGid(),mode&0777)) return FALSE;
         return !OutEntry || EfsEntry(resolved+2, OutEntry);
     }
     UINT32 parentCluster = 0;
@@ -1863,9 +1954,10 @@ BOOLEAN FsWriteFile(FsDirEntry *Entry, const VOID *Buffer, UINT32 Size) {
     if (!Entry || Entry->IsCd || !SelectVolume(Entry->Drive)) return FALSE;
     if (!gWriteSectors || !gReadSectors || Entry->IsDirectory) return FALSE;
     if (Size && !Buffer) return FALSE;
-    if (volume->efs) {
-        if (efs_write(volume->efs, Entry->EfsPath, 0, Buffer, Size) ||
-            efs_truncate(volume->efs, Entry->EfsPath, Size)) return FALSE;
+    Efs *fs = PathFs(Entry->EfsPath);
+    if (fs) {
+        if (efs_write(fs, Entry->EfsPath, 0, Buffer, Size) ||
+            efs_truncate(fs, Entry->EfsPath, Size)) return FALSE;
         Entry->FileSize = Size;
         return TRUE;
     }
@@ -1990,8 +2082,9 @@ fail:
     return FALSE;
 }
 BOOLEAN FsTouch(const FsDirEntry *entry) {
-    if (!SelectVolume(entry->Drive) || volume->disk == CD_DISK) return FALSE;
-    if (volume->efs) return efs_touch(volume->efs, entry->EfsPath) == EFS_OK;
+    if (!SelectVolume(entry->Drive)) return FALSE;
+    Efs *fs = PathFs(entry->EfsPath);
+    if (fs) return efs_touch(fs, entry->EfsPath) == EFS_OK;
     if (!entry->DirEntryLba || !gWriteSectors ||
         !gReadSectors(entry->DirEntryLba,1,gSectorBuf)) return FALSE;
     SetFatWriteTime((FatDirItem *)(gSectorBuf + entry->DirEntryOffset));
@@ -2003,7 +2096,9 @@ BOOLEAN FsDeletePath(const CHAR8 *Path) {
     FsDirEntry entry;
     if (!FsFindPath(Path, &entry)) return FALSE;
     if (entry.IsCd) return FALSE;
-    if (volume->efs) return efs_remove(volume->efs, entry.EfsPath) == EFS_OK;
+    Efs *fs = PathFs(entry.EfsPath);
+    if (fs == tmpfs && !strcasecmp(entry.EfsPath, "/tmp")) return FALSE;
+    if (fs) return efs_remove(fs, entry.EfsPath) == EFS_OK;
     if (!entry.DirEntryLba) return FALSE;
     if (!gReadSectors(entry.DirEntryLba, 1, gSectorBuf)) return FALSE;
     gSectorBuf[entry.DirEntryOffset] = 0xE5;
@@ -2033,11 +2128,12 @@ BOOLEAN FsRenamePath(const CHAR8 *OldPath, const CHAR8 *NewPath) {
     if (FsPathDrive((const char *)OldPath) != FsPathDrive((const char *)NewPath)) return FALSE;
     if (FsIsCdPath((const char *)OldPath) || FsIsCdPath((const char *)NewPath)) return FALSE;
     char src[256], dst[256];
-    if (FsIsEfs(FsPathDrive((const char *)OldPath))) {
-        if (!FsResolvePath((const char *)OldPath, src) ||
-            !FsResolvePath((const char *)NewPath, dst) || !SelectVolume(src[0]-'A')) return FALSE;
-        return !efs_rename(volume->efs, src+2, dst+2);
-    }
+    if (!FsResolvePath((const char *)OldPath, src) ||
+        !FsResolvePath((const char *)NewPath, dst) || !SelectVolume(src[0]-'A')) return FALSE;
+    Efs *fs = PathFs(src+2);
+    if (fs != PathFs(dst+2)) return FALSE;
+    if (fs == tmpfs && (!strcasecmp(src+2,"/tmp") || !strcasecmp(dst+2,"/tmp"))) return FALSE;
+    if (fs) return !efs_rename(fs, src+2, dst+2);
     FsDirEntry oldEntry;
     if (!FsFindPath(OldPath, &oldEntry) || oldEntry.DirEntryLba == 0) return FALSE;
     FsDirEntry existing;
@@ -2170,11 +2266,18 @@ static int allowed(const FsDirEntry *entry,unsigned need) {
 int FsAccess(const char *path,unsigned need,unsigned options) {
     char full[256];
     if (!FsResolvePath(path,full)) return ENOENT;
-    if (!FsIsEfs(full[0]-'A'))
+    BOOLEAN temporary = FsTmpPath(full[0]-'A',full+2);
+    if (temporary && !full[6] && (options & ACCESS_PARENT)) return EBUSY;
+    if (!temporary && !FsIsEfs(full[0]-'A'))
         return UserUid() && ((need&2) || options) ? EACCES : 0;
     if (!SelectVolume(full[0]-'A')) return ENOENT;
     FsDirEntry dir,entry;
-    if (!EfsEntry("/",&dir)) return EIO;
+    if (volume->efs) {
+        if (!EfsEntry("/",&dir)) return EIO;
+    } else {
+        memset(&dir,0,sizeof dir);
+        dir.permissions=0755;
+    }
     if (!full[3]) return options&ACCESS_PARENT ? EPERM : allowed(&dir,need);
     char *part=full+3;
     for (;;) {
@@ -2186,6 +2289,9 @@ int FsAccess(const char *path,unsigned need,unsigned options) {
         if (!end) {
             if ((options&ACCESS_PARENT) || (!found && (options&ACCESS_CREATE))) {
                 if (found && (entry.flags&EFS_IMMUTABLE)) return EPERM;
+                // Sticky directory semantics for the shared temporary directory.
+                if (found && temporary && !strcasecmp(dir.EfsPath,"/tmp") &&
+                    UserUid() && UserUid()!=dir.uid && UserUid()!=entry.uid) return EPERM;
                 return allowed(&dir,3);
             }
             return found ? allowed(&entry,need) : ENOENT;
@@ -2203,29 +2309,50 @@ int FsSetOwnerMode(const char *path,int owner,int group,int mode) {
     if (rc) return rc;
     FsDirEntry e;
     if (!FsFindPath((CHAR8 *)path,&e)) return ENOENT;
-    if (!FsIsEfs(e.Drive)) return ENOTSUP;
+    if (!e.EfsPath[0]) return ENOTSUP;
     if (UserUid() && (mode<0 || UserUid()!=e.uid)) return EPERM;
     if (e.flags&EFS_IMMUTABLE) return EPERM;
     if (owner<0) owner=e.uid;
     if (group<0) group=e.gid;
     if (mode<0) mode=e.permissions;
-    return efs_setattr(volume->efs,e.EfsPath,owner,group,mode) ? EIO : 0;
+    return efs_setattr(PathFs(e.EfsPath),e.EfsPath,owner,group,mode) ? EIO : 0;
 }
 
 // A read error must never turn an authenticated console into a root shell.
 int FsLoginRequired(void) {
     EfsInode db;
-    return volumes[0].efs && efs_stat(volumes[0].efs,"/etc/passwd",&db)!=EFS_NOTFOUND;
+    return volumes[0].efs && (efs_stat(volumes[0].efs,"/etc/passwd",&db)!=EFS_NOTFOUND ||
+        efs_stat(volumes[0].efs,"/etc/shadow",&db)!=EFS_NOTFOUND);
+}
+
+// Provision homes without temporarily changing the caller's credentials.
+int FsEnsureHome(const char *path,unsigned uid,unsigned gid) {
+    Efs *fs=volumes[0].efs;
+    if (!fs) return EROFS;
+    EfsInode inode;
+    const char *dirs[]={"/home",path};
+    for (unsigned i=0;i<2;i++) {
+        unsigned owner=i ? uid : 0;
+        int rc=efs_stat(fs,dirs[i],&inode);
+        if (rc==EFS_NOTFOUND) {
+            if (efs_create_as(fs,dirs[i],EFS_DIR,owner,i ? gid : 0,i ? 0700 : 0755))
+                return ENOSPC;
+        } else if (rc || inode.mode!=EFS_DIR || inode.uid!=owner ||
+                   !(inode.flags&EFS_PERMISSIONS) || (inode.permissions & (i ? 0077 : 0022)))
+            return EACCES;
+    }
+    return 0;
 }
 
 // The account service writes only these fixed, protected EFS paths.
-int FsPublishAccounts(const char *data,size_t len) {
+int FsPublishAccounts(int secret,const char *data,size_t len) {
     Efs *fs=volumes[0].efs;
-    const char *tmp="/etc/passwd.new";
+    const char *tmp=secret?"/etc/shadow.new":"/etc/passwd.new";
+    const char *target=secret?"/etc/shadow":"/etc/passwd";
     int rc=efs_remove(fs,tmp);
     if (rc && rc!=EFS_NOTFOUND) return EIO;
-    if (efs_create_as(fs,tmp,EFS_FILE,0,0,0600)) return EIO;
-    if (efs_write(fs,tmp,0,data,len) || efs_rename(fs,tmp,"/etc/passwd")) {
+    if (efs_create_as(fs,tmp,EFS_FILE,0,0,secret?0600:0644)) return EIO;
+    if (efs_write(fs,tmp,0,data,len) || efs_rename(fs,tmp,target)) {
         efs_remove(fs,tmp);
         return EIO;
     }

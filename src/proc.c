@@ -17,6 +17,9 @@ static const char *const processFiles[]={"comm","cmdline","status","stat",NULL};
 static volatile uint64_t userTicks, systemTicks, idleTicks;
 static volatile unsigned load[3];
 static uint64_t networkPolls;
+void ProcCounters(uint64_t *user,uint64_t *system,uint64_t *idle,uint64_t *polls) {
+    *user=userTicks; *system=systemTicks; *idle=idleTicks; *polls=networkPolls;
+}
 void ProcNetworkPoll(void) { ++networkPolls; }
 
 // Sample at PIT frequency. A CPU waiting in a polling syscall with no

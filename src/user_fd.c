@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "user_fd.h"
+#include "mapping.h"
 #include "user.h"
 #include "dev.h"
 #include "tty.h"
@@ -85,6 +86,22 @@ int FdInit(UserFd *table) {
         if (install(table + i, i, i ? O_WRONLY : O_RDONLY, NULL, NULL))
             return -1;
     return 0;
+}
+
+// A window starts a separate terminal session. Inheriting the GUI's
+// descriptions would share O_NONBLOCK with every other window.
+int FdNewConsole(UserFd *table) {
+    UserFd fresh[3]={0};
+    int failed=FdInit(fresh);
+    for (int i=0;i<3;i++) {
+        if (failed) {
+            if (fresh[i].file) drop(fresh+i);
+        } else {
+            if (table[i].file) drop(table+i);
+            table[i]=fresh[i];
+        }
+    }
+    return failed;
 }
 
 void FdCopy(UserFd *to, const UserFd *from) {
@@ -241,6 +258,7 @@ intptr_t FdCall(const OsApi *api, UserFd *table, uintptr_t op, uintptr_t a, uint
     case SYS_SEEK:
         return h < 3 ? fail(ESPIPE) : d->backend->Seek(h, (off_t)b, c);
     case SYS_SYNC:
+        if (MapFileSync(d)) return fail(EIO);
         return h < 3 ? fail(EINVAL) : d->backend->Sync(h);
     case SYS_READLINE:
     case SYS_WRITE:
@@ -285,7 +303,10 @@ intptr_t FdCall(const OsApi *api, UserFd *table, uintptr_t op, uintptr_t a, uint
         if (writing) {
             if (h >= 3 && (d->flags & O_APPEND) && d->backend->Seek(h, 0, SEEK_END) < 0)
                 return -1;
-            return d->backend->Write(h, (void *)b, c);
+            off_t at=d->backend->Seek(h,0,SEEK_CUR);
+            int n=d->backend->Write(h,(void *)b,c);
+            if (n>0) MapWritten(d,at,(void *)b,n);
+            return n;
         }
         if (node) {
             // Do not consume another session's input or steal its focus.
@@ -312,9 +333,59 @@ intptr_t FdCall(const OsApi *api, UserFd *table, uintptr_t op, uintptr_t a, uint
             *(char *)b = ch == '\r' ? '\n' : ch;
             return 1;
         }
+        if (MapFileSync(d)) return fail(EIO);
         return d->backend->Read(h, (void *)b, c);
     }
     default:
         return fail(ENOSYS);
     }
+}
+
+#include <poll.h>
+short FdPoll(UserFd *table,int fd,short events) {
+    if (fd<0) return 0;
+    if (fd>=OS_FD_LIMIT || !table[fd].file) return POLLNVAL;
+    Description *d=table[fd].file;
+    int in=events&(POLLIN|POLLRDNORM),out=events&(POLLOUT|POLLWRNORM);
+    Pipe *q=d->pipe;
+    if (q) {
+        if ((d->flags&O_ACCMODE)==O_RDONLY)
+            return (q->used?in:0) | (q->writers?0:POLLHUP);
+        return (q->used<PIPE_CAPACITY?out:0) | (q->readers?0:POLLERR);
+    }
+    int node=device(d->handle);
+    if (node && node<DEV_NULL) {
+        if ((d->flags&O_ACCMODE)==O_RDONLY) out=0;
+        if ((d->flags&O_ACCMODE)==O_WRONLY || node!=TtyCurrent()+1 || !KbdReadable()) in=0;
+    }
+    return in|out;
+}
+
+int FdBacking(UserFd *table,int fd,UserFd *out) {
+    if ((unsigned)fd>=OS_FD_LIMIT || !table[fd].file) return EBADF;
+    Description *d=table[fd].file;
+    if (d->handle<3) return ENODEV;
+    if ((d->flags&O_ACCMODE)==O_WRONLY) return EACCES;
+    d->refs++;
+    *out=(UserFd){d,(d->flags&O_ACCMODE)==O_RDWR};
+    return 0;
+}
+void FdRelease(UserFd *fd) { if (fd->file) drop(fd); }
+void FdRetain(UserFd *fd) { fd->file->refs++; }
+
+// The backend has no pread/pwrite. Preserve the shared open offset.
+int FdPage(UserFd *fd,void *page,off_t offset,int write) {
+    Description *d=fd->file;
+    const OsFileApi *f=d->backend;
+    int h=d->handle;
+    struct stat st;
+    if (f->Fstat(h,&st)<0) return EIO;
+    if (offset>=st.st_size) return 0;
+    size_t count=st.st_size-offset;
+    if (count>4096) count=4096;
+    off_t old=f->Seek(h,0,SEEK_CUR);
+    if (old<0 || f->Seek(h,offset,SEEK_SET)<0) return EIO;
+    int n=write?f->Write(h,page,count):f->Read(h,page,count);
+    if (f->Seek(h,old,SEEK_SET)<0 || n!=(int)count) return EIO;
+    return write && f->Sync(h)<0 ? EIO:0;
 }

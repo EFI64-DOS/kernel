@@ -16,9 +16,22 @@ UINT32  gFbStride = 0;
 static UINT32 gFbWidth = 0;
 static UINT32 gFbHeight = 0;
 static OsFramebuffer nativeScreen;
+static OsTextScreen terminals[TTY_SLOTS-TTY_COUNT],*textScreen;
+
+int WindowScreenRead(unsigned tty,void *out,unsigned sequence) {
+    OsTextScreen *t=terminals+(tty-TTY_COUNT);
+    if (sequence==t->sequence) return 0;
+    memcpy(out,t,sizeof *t);
+    return 1;
+}
+
+unsigned ConsoleDimensions(void) {
+    return (gFbWidth<<16) | (gFbHeight&0xffff);
+}
 
 OsFramebuffer ConsoleFramebuffer(void) {
     OsFramebuffer result = nativeScreen;
+    if (textScreen) return (OsFramebuffer){0};
     if (result.pixels) result.pixels = gFbBase;
     return result;
 }
@@ -61,6 +74,10 @@ static void UpdateDosDisplayScale(void) {
 
 void ConsoleClear(void) {
     ConsoleResetAnsi();
+    if (textScreen) {
+        memset(textScreen->cells,0,sizeof textScreen->cells);
+        textScreen->sequence++;
+    }
     if (gFbBase)
         memset(gFbBase, 0, (UINTN)gFbStride * gFbHeight * sizeof(*gFbBase));
     gCursorX = gCursorY = 0;
@@ -135,6 +152,11 @@ static const UINT8 *GetGlyphRows(CHAR8 ch, UINT8 boxRows[16]) {
 }
 
 void DrawGlyph8x16(UINT32 col, UINT32 row, CHAR8 ch, UINT32 fg, UINT32 bg) {
+    if (textScreen) {
+        if (col<WT_COLS && row<WT_ROWS)
+            textScreen->cells[row*WT_COLS+col]=(OsCell){fg,bg,(unsigned char)ch};
+        return;
+    }
     UINT8 boxRows[16];
     const UINT8 *glyph = GetGlyphRows(ch, boxRows);
     UINT32 px = col * FONT_W;
@@ -151,6 +173,13 @@ void DrawGlyph8x16(UINT32 col, UINT32 row, CHAR8 ch, UINT32 fg, UINT32 bg) {
 
 
 void ScrollUp(void) {
+    if (textScreen) {
+        OsCell *c=textScreen->cells;
+        memmove(c,c+WT_COLS,(WT_ROWS-1)*WT_COLS*sizeof *c);
+        for (unsigned i=(WT_ROWS-1)*WT_COLS;i<WT_ROWS*WT_COLS;i++)
+            c[i]=(OsCell){gFgColor,gBgColor,' '};
+        return;
+    }
     UINT32 totalScanlines = gRows * FONT_H;
 
     for (UINT32 y = FONT_H; y < totalScanlines; y++) {
@@ -204,7 +233,14 @@ typedef struct {
     UINT32 x, y, fg, bg;
     __typeof__(ansi) parser;
 } VirtualScreen;
-static VirtualScreen screens[TTY_COUNT];
+static VirtualScreen screens[TTY_SLOTS];
+
+void WindowScreenReset(unsigned tty) {
+    OsTextScreen *t=terminals+(tty-TTY_COUNT);
+    memset(t,0,sizeof *t);
+    t->sequence=1;
+    screens[tty]=(VirtualScreen){.fg=0xaaaaaa,.parser={.fg=7,.visible=TRUE}};
+}
 
 int ConsoleAllocate(unsigned tty) {
     if (!nativeScreen.pixels) return 0;
@@ -224,6 +260,14 @@ void ConsoleBind(unsigned tty) {
     old->x = gCursorX; old->y = gCursorY;
     old->fg = gFgColor; old->bg = gBgColor;
     old->parser = ansi;
+    if (textScreen) {
+        textScreen->x=gCursorX;
+        textScreen->y=gCursorY;
+        textScreen->cursor=ansi.visible;
+    }
+    textScreen=tty>=TTY_COUNT ? terminals+(tty-TTY_COUNT) : NULL;
+    gCols=textScreen ? WT_COLS : gFbWidth/FONT_W;
+    gRows=textScreen ? WT_ROWS : gFbHeight/FONT_H;
     VirtualScreen *next = screens + tty;
     gFbBase = next->pixels;
     gCursorX = next->x; gCursorY = next->y;
@@ -237,9 +281,24 @@ void ConsolePresent(unsigned tty) {
     __asm__ volatile("rep movsl" : "+S"(src), "+D"(dst), "+c"(count) : : "memory");
 }
 
+// Ring 3 draws into its existing terminal buffer. Only kernel-owned
+// pointers and the physical GOP pitch participate in the final copy.
+int ConsoleDamage(unsigned x,unsigned y,unsigned w,unsigned h) {
+    if (x>=gFbWidth || y>=gFbHeight || w>gFbWidth-x || h>gFbHeight-y) return 0;
+    if (TtyCurrent()!=TtyVisible()) return 1;
+    for (unsigned row=y;row<y+h;row++) {
+        size_t off=(size_t)row*gFbStride+x;
+        UINT32 *src=gFbBase+off;
+        volatile UINT32 *dst=nativeScreen.pixels+off;
+        size_t count=w;
+        __asm__ volatile("rep movsl" : "+S"(src), "+D"(dst), "+c"(count) : : "memory");
+    }
+    return 1;
+}
+
 // Invert just the bottom two scanlines, so moving the cursor preserves text.
 static void ToggleCursor(void) {
-    if (!ansi.visible) return;
+    if (textScreen || !ansi.visible) return;
     for (UINT32 y = FONT_H - 2; y < FONT_H; ++y) {
         UINT32 *line = gFbBase + (gCursorY * FONT_H + y) * gFbStride + gCursorX * FONT_W;
         for (UINT32 x = 0; x < FONT_W; ++x) line[x] ^= 0xffffff;
@@ -258,7 +317,7 @@ static UINT32 ConsoleColor(UINT8 index) {
     // ANSI orders red before blue. VGA uses the opposite order.
     static const UINT8 vga[] = {0, 4, 2, 6, 1, 5, 3, 7};
     UINT32 rgb = kVgaPalette[vga[index & 7] | (index & 8)];
-    if (!nativeScreen.redFirst) return rgb;
+    if (textScreen || !nativeScreen.redFirst) return rgb;
     return ((rgb & 255) << 16) | (rgb & 0xff00) | (rgb >> 16);
 }
 
@@ -296,6 +355,11 @@ static UINT32 ClampCell(UINT32 pos, UINT32 size) {
 }
 
 static void EraseCells(UINT32 first, UINT32 end) {
+    if (textScreen) {
+        while (first<end && first<WT_COLS*WT_ROWS)
+            textScreen->cells[first++]=(OsCell){gFgColor,gBgColor,' '};
+        return;
+    }
     while (first < end) {
         UINT32 col = first % gCols, row = first / gCols;
         UINT32 count = end - first;
@@ -411,7 +475,8 @@ static void ConsoleByte(CHAR8 ch) {
 }
 
 void ConsoleWrite(const char *text, UINTN length) {
-    if (!gFbBase || !gCols || !gRows) return;
+    if ((!textScreen && !gFbBase) || !gCols || !gRows) return;
+    if (textScreen) textScreen->sequence++;
     ToggleCursor();
     for (UINTN i = 0; i < length; ++i) ConsoleByte((CHAR8)text[i]);
     ToggleCursor();

@@ -25,7 +25,7 @@ int DevLookup(const char *path) {
         if (!s[4]) return num;
         if (s[4]>='0' && s[4]<='9' && !s[5]) {
             num=num*10+s[4]-'0';
-            if (num<=TTY_COUNT) return num;
+            if (num<=TTY_COUNT || num==TtyCurrent()+1) return num;
         }
     }
     return DEV_MISSING;

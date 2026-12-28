@@ -9,6 +9,12 @@ typedef struct {
 
 int FdIsConsole(UserFd *table,int fd);
 int FdInit(UserFd *table);
+int FdNewConsole(UserFd *table);
 void FdCopy(UserFd *to, const UserFd *from);
 void FdCloseAll(UserFd *table, int execOnly);
 intptr_t FdCall(const OsApi *api, UserFd *table, uintptr_t op, uintptr_t a, uintptr_t b, uintptr_t c);
+short FdPoll(UserFd *table,int fd,short events);
+int FdBacking(UserFd *table,int fd,UserFd *out);
+void FdRelease(UserFd *fd);
+void FdRetain(UserFd *fd);
+int FdPage(UserFd *fd,void *page,off_t offset,int write);

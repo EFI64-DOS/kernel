@@ -103,6 +103,7 @@ int VmmMapPage(uint64_t root, uint64_t va, uint64_t pa, uint64_t flags) {
 // Software bits 9 and 10. Only managed RAM is copied on write.
 #define PTE_COW (1ull<<9)
 #define MANAGED (1ull<<10)
+#define SHARED (1ull<<11)
 
 int VmmPrivate(uint64_t root,uint64_t va,const void *data,uint64_t flags) {
     uintptr_t pa=PmmFrame(data);
@@ -127,7 +128,7 @@ static int cloneTable(uint64_t *src,uint64_t *dst,int level) {
         } else {
             if (entry&MANAGED) {
                 PmmRetain(entry&ADDRESS);
-                if (entry&VM_WRITE) src[i]=entry=(entry&~VM_WRITE)|PTE_COW;
+                if ((entry&VM_WRITE) && !(entry&SHARED)) src[i]=entry=(entry&~VM_WRITE)|PTE_COW;
             }
             dst[i]=entry; // framebuffer intentionally remains shared
         }
@@ -208,4 +209,291 @@ void VmmDestroy(uint64_t root) {
         return;
     destroyTable(((uint64_t *)root)[USER_BASE >> 39], 3);
     VmmFree((void *)root);
+}
+
+// The lower gigabyte contains the gates, image, legacy heap and video.
+// Leave the top gigabyte for the original stack and its guard.
+#include "mapping.h"
+#include <sys/mman.h>
+#include <errno.h>
+#define MAP_LOW (USER_BASE+(1ull<<30))
+#define MAP_HIGH (USER_END-(1ull<<30))
+#define DIRTY 64ull
+struct MappingFile {
+    MappingFile *next;
+    UserFd fd;
+    uintptr_t va;
+    off_t offset;
+    uint64_t root;
+    MappingFile *other,**back;
+};
+// Index live aliases by open description, including mappings made after fork.
+// Every registered node holds a reference until its PTE is removed.
+static MappingFile *aliases[128];
+static MappingFile **chain(struct Description *file) {
+    return aliases+(((uintptr_t)file>>4)&127);
+}
+static void registerFile(MappingFile *f,uint64_t root) {
+    f->root=root;
+    f->back=chain(f->fd.file);
+    f->other=*f->back;
+    if (f->other) f->other->back=&f->other;
+    *f->back=f;
+}
+static void unregisterFile(MappingFile *f) {
+    *f->back=f->other;
+    if (f->other) f->other->back=f->back;
+    FdRelease(&f->fd);
+    free(f);
+}
+
+uintptr_t VmmFutexKey(uint64_t root,uintptr_t address) {
+    uint64_t *e=leaf(root,address,0);
+    return e && (*e&SHARED) ? (*e&ADDRESS)+(address&4095) : 0;
+}
+
+static uint64_t protection(uint64_t entry,int prot) {
+    entry &= ~(VM_NX|VM_USER|VM_WRITE|PTE_COW);
+    // A supervisor-only leaf retains the managed frame for PROT_NONE.
+    if (prot) entry|=VM_USER;
+    if (nxEnabled && !(prot&PROT_EXEC)) entry|=VM_NX;
+    if (prot&PROT_WRITE)
+        entry|=(entry&SHARED) || PmmRefs(entry&ADDRESS)==1 ? VM_WRITE:PTE_COW;
+    return entry;
+}
+static int range(uintptr_t a,size_t n) {
+    return !(a&4095) && a>=MAP_LOW && a<MAP_HIGH && n<=MAP_HIGH-a;
+}
+static int validProt(int prot) {
+    return !(prot&~7) && (prot&6)!=6;
+}
+
+static int syncFile(MappingFile *f) {
+    uint64_t *pte=leaf(f->root,f->va,0);
+    if (!f->fd.flags || !pte || !(*pte&SHARED)) return 0;
+    if (!(*pte&DIRTY)) return 0;
+    int error=FdPage(&f->fd,(void *)(*pte&ADDRESS),f->offset,1);
+    if (!error) { *pte&=~DIRTY; flush(f->root,f->va); }
+    return error;
+}
+
+int MapFileSync(struct Description *file) {
+    for (MappingFile *f=*chain(file);f;f=f->other)
+        if (f->fd.file==file && syncFile(f)) return EIO;
+    return 0;
+}
+void MapWritten(struct Description *file,off_t offset,const void *data,size_t size) {
+    if (offset<0 || !size) return;
+    for (MappingFile *f=*chain(file);f;f=f->other) {
+        if (f->fd.file!=file) continue;
+        uint64_t start=offset>f->offset?offset:f->offset;
+        uint64_t end=offset+size,limit=(uint64_t)f->offset+4096;
+        if (limit<end) end=limit;
+        if (start>=end) continue;
+        uintptr_t pa=*leaf(f->root,f->va,0)&ADDRESS;
+        memmove((void *)(pa+start-f->offset),(const char *)data+(start-offset),end-start);
+    }
+}
+
+// Walk only populated subtrees. Drop empty page tables on unmap, but
+// retain them while committing a staged MAP_FIXED replacement.
+static int eraseRange(AddressSpace *mm,uint64_t *table,int shift,
+                      uintptr_t start,uintptr_t end,int keep,int pruneOnly) {
+    uintptr_t step=1ull<<shift;
+    while (start<end) {
+        uintptr_t next=(start&~(step-1))+step;
+        uint64_t *e=table+((start>>shift)&511);
+        if (*e&PRESENT) {
+            if (shift==12) {
+                if (!pruneOnly && (*e&MANAGED)) {
+                    PmmRelease(*e&ADDRESS);
+                    *e=0;
+                    mm->bytes-=4096;
+                    flush(mm->root,start);
+                }
+            } else {
+                uint64_t *child=(void *)(*e&ADDRESS);
+                if (eraseRange(mm,child,shift-9,start,next<end?next:end,keep,pruneOnly)) {
+                    *e=0;
+                    VmmFree(child);
+                }
+            }
+        }
+        start=next;
+    }
+    if (keep || shift==30) return 0;
+    for (unsigned i=0;i<512;i++) if (table[i]&PRESENT) return 0;
+    return 1;
+}
+static void erase(AddressSpace *mm,uintptr_t a,uintptr_t end,int keep,int pruneOnly) {
+    uint64_t e=((uint64_t *)mm->root)[USER_BASE>>39];
+    eraseRange(mm,(void *)(e&ADDRESS),30,a,end,keep,pruneOnly);
+}
+
+int MapChange(AddressSpace *mm,int op,uintptr_t a,size_t n,int arg) {
+    if (op==SYS_MPROTECT) {
+        // Also allow RELRO and stack guards on managed image/stack pages.
+        // Never change the syscall gates, argument block or video aperture.
+        if ((a&4095) || a<USER_BASE+0x400000 || a>=USER_END || n>USER_END-a) return EINVAL;
+    } else if (!range(a,n)) return EINVAL;
+    if (op==SYS_MPROTECT && !validProt(arg)) return EINVAL;
+    if (op==SYS_MSYNC && ((arg&~7) || ((arg&MS_SYNC)&&(arg&MS_ASYNC)))) return EINVAL;
+    if (!n) return op==SYS_MUNMAP?EINVAL:0;
+    uintptr_t end=a+PAGE_ROUND(n);
+    if (op!=SYS_MUNMAP) {
+        for (uintptr_t v=a;v<end;v+=4096) {
+            uint64_t *e=leaf(mm->root,v,0);
+            if (!e || !(*e&MANAGED)) return ENOMEM;
+        }
+    }
+    for (MappingFile *f=mm->files;f;f=f->next) {
+        if (f->va<a || f->va>=end) continue;
+        if (op==SYS_MPROTECT) {
+            if ((arg&PROT_WRITE) && !f->fd.flags) return EACCES;
+        } else if (op==SYS_MSYNC) {
+            // Dirty bits belong to each translation, including sibling aliases.
+            for (MappingFile *other=*chain(f->fd.file);other;other=other->other)
+                if (other->fd.file==f->fd.file && other->offset==f->offset && syncFile(other)) return EIO;
+        } else if (syncFile(f)) return EIO;
+    }
+    if (op==SYS_MSYNC) return 0;
+    if (op==SYS_MUNMAP) {
+        MappingFile **it=&mm->files;
+        while (*it) {
+            MappingFile *f=*it;
+            if (f->va<a || f->va>=end) { it=&f->next; continue; }
+            *it=f->next;
+            unregisterFile(f);
+        }
+        erase(mm,a,end,arg,0);
+        return 0;
+    }
+    for (uintptr_t v=a;v<end;v+=4096) {
+        uint64_t *e=leaf(mm->root,v,0);
+        *e=protection(*e,arg);
+        flush(mm->root,v);
+    }
+    return 0;
+}
+
+static uintptr_t hole(uint64_t root,uintptr_t base,size_t n,int fixed) {
+    while (range(base,n)) {
+        uintptr_t v=base;
+        for (;v<base+n;v+=4096) {
+            uint64_t *e=leaf(root,v,0);
+            if (e && (*e&PRESENT)) break;
+        }
+        if (v==base+n) return base;
+        if (fixed) return 0;
+        base=v+4096;
+    }
+    return 0;
+}
+
+intptr_t MapCreate(AddressSpace *mm,UserFd *files,const OsMap *r) {
+    int flags=r->flags,shared=flags&MAP_SHARED;
+    int fixed=flags&(MAP_FIXED|MAP_FIXED_NOREPLACE);
+    uintptr_t a=r->addr;
+    if (!validProt(r->prot) || !r->length || (flags&3)==0 || (flags&3)==3 ||
+        (flags&~(3|MAP_FIXED|MAP_FIXED_NOREPLACE|MAP_ANON|MAP_STACK|MAP_NORESERVE)) ||
+        (r->offset&4095) || r->offset<0) return -EINVAL;
+    if (r->length>MAP_HIGH-MAP_LOW) return -ENOMEM;
+    size_t n=PAGE_ROUND(r->length);
+    if (fixed && !range(a,n)) return -EINVAL;
+    if (flags&MAP_FIXED_NOREPLACE) {
+        if (!hole(mm->root,a,n,1)) return -EEXIST;
+    } else if (!fixed) {
+        a=hole(mm->root,a&~4095ull,n,1);
+        if (!a) a=hole(mm->root,MAP_LOW,n,0);
+        if (!a) return -ENOMEM;
+    }
+    UserFd fd={0};
+    if (!(flags&MAP_ANON)) {
+        if (n>INT32_MAX || r->offset>INT32_MAX-n) return -EOVERFLOW;
+        int err=FdBacking(files,r->fd,&fd);
+        if (err) return -err;
+        if (!shared && MapFileSync(fd.file)) { FdRelease(&fd); return -EIO; }
+        if (shared && (r->prot&PROT_WRITE) && !fd.flags) { FdRelease(&fd); return -EACCES; }
+    }
+    // Stage all resources before replacing any MAP_FIXED translation.
+    int err=ENOMEM;
+    uintptr_t *frames=HeapTryAlloc(n/4096*sizeof *frames);
+    MappingFile *pending=NULL;
+    size_t count=0;
+    if (!frames) goto fail;
+    for (size_t i=0;i<n;i+=4096) {
+        if (!leaf(mm->root,a+i,1)) goto fail;
+        uintptr_t pa=0;
+        if (shared && fd.file) {
+            MappingFile *f=HeapTryAlloc(sizeof *f);
+            if (!f) goto fail;
+            *f=(MappingFile){pending,fd,a+i,r->offset+i};
+            FdRetain(&f->fd);
+            pending=f;
+            for (MappingFile *old=*chain(fd.file);old;old=old->other)
+                if (old->fd.file==fd.file && old->offset==f->offset) {
+                    pa=*leaf(old->root,old->va,0)&ADDRESS;
+                    PmmRetain(pa);
+                    break;
+                }
+        }
+        if (!pa) {
+            pa=PmmFrame(NULL);
+            if (!pa) goto fail;
+            if (fd.file && FdPage(&fd,(void *)pa,r->offset+i,0)) {
+                PmmRelease(pa); err=EIO; goto fail;
+            }
+        }
+        frames[count++]=pa;
+    }
+    if (fixed && (err=MapChange(mm,SYS_MUNMAP,a,n,1))) goto fail;
+    for (size_t i=0;i<count;i++) {
+        uintptr_t v=a+i*4096;
+        *leaf(mm->root,v,0)=protection(frames[i]|PRESENT|MANAGED|(shared?SHARED:0),r->prot);
+        flush(mm->root,v);
+    }
+    mm->bytes+=n;
+    while (pending) {
+        MappingFile *f=pending;
+        registerFile(f,mm->root);
+        pending=f->next; f->next=mm->files; mm->files=f;
+    }
+    free(frames);
+    FdRelease(&fd);
+    return a;
+fail:
+    erase(mm,a,a+n,0,1);
+    while (count) PmmRelease(frames[--count]);
+    free(frames);
+    while (pending) {
+        MappingFile *f=pending;
+        pending=f->next; FdRelease(&f->fd); free(f);
+    }
+    FdRelease(&fd);
+    return -err;
+}
+int MapCopy(AddressSpace *dst,AddressSpace *src) {
+    dst->bytes=src->bytes;
+    dst->heapSize=src->heapSize;
+    for (MappingFile *f=src->files;f;f=f->next) {
+        MappingFile *copy=HeapTryAlloc(sizeof *copy);
+        if (!copy) return 0;
+        *copy=*f;
+        FdRetain(&copy->fd);
+        registerFile(copy,dst->root);
+        copy->next=dst->files;
+        dst->files=copy;
+    }
+    return 1;
+}
+void MapRelease(AddressSpace *mm) {
+    if (!mm || --mm->refs) return;
+    while (mm->files) {
+        MappingFile *f=mm->files;
+        mm->files=f->next;
+        syncFile(f);
+        unregisterFile(f);
+    }
+    VmmDestroy(mm->root);
+    free(mm);
 }

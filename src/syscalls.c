@@ -42,20 +42,26 @@ static BOOLEAN gStdinNonBlock = FALSE;
 
 typedef struct { char dirs[26][256]; int drive; } WorkingDirs;
 static WorkingDirs working[MAX_THREADS] = {{.dirs={[2]="/"},.drive=2}};
-#define driveDirs (working[ThreadCurrentId()].dirs)
-#define currentDrive (working[ThreadCurrentId()].drive)
+static unsigned dirIndex[MAX_THREADS], dirRefs[MAX_THREADS]={1};
+#define driveDirs (working[dirIndex[ThreadCurrentId()]].dirs)
+#define currentDrive (working[dirIndex[ThreadCurrentId()]].drive)
+void FsThreadDrop(int id) { --dirRefs[dirIndex[id]]; }
+void FsThreadShare(int id) {
+    FsThreadDrop(id);
+    dirIndex[id]=dirIndex[ThreadCurrentId()];
+    ++dirRefs[dirIndex[id]];
+}
 
 void FsThreadInit(int dest,int source) {
-    if (source >= 0) working[dest] = working[source];
-    else working[dest] = (WorkingDirs){.dirs={[2]="/"},.drive=2};
+    unsigned idx=0;
+    while (idx<MAX_THREADS && dirRefs[idx]) idx++;
+    if (idx==MAX_THREADS) __builtin_trap();
+    dirIndex[dest]=idx;
+    dirRefs[idx]=1;
+    if (source >= 0) working[idx] = working[dirIndex[source]];
+    else working[idx] = (WorkingDirs){.dirs={[2]="/"},.drive=2};
 }
 #define gCwd driveDirs[currentDrive]
-
-#define PROT_NONE  0x0
-#define PROT_READ  0x1
-#define PROT_WRITE 0x2
-#define PROT_EXEC  0x4
-#define MAP_FAILED ((void *)-1)
 
 static int baseDrive(const char *path) {
     if (!path) return -1;
@@ -128,11 +134,13 @@ int FsPathDrive(const char *path) {
 
 volatile BOOLEAN    gInEmu2       = FALSE;
 
-typedef struct __attribute__((aligned(16))) AllocHeader {
+typedef struct AllocHeader {
     size_t Size;
     size_t Magic;
     struct AllocHeader *NextFree;
+    size_t reserved; // The MS x64 layout must also preserve alignment after hdr+1.
 } AllocHeader;
+_Static_assert(sizeof(AllocHeader)%16==0,"heap alignment");
 
 #define ALLOC_MAGIC      0x48454150424C4B21ULL // "HEAPBLK!"
 #define FREE_BLOCK_MAGIC 0x46524545424C4B21ULL // "FREEBLK!"
@@ -680,6 +688,8 @@ static int CommitOpenFile(int file) {
 
 int fsync(int file) {
     if (CommitOpenFile(file)) return -1;
+    OpenFileSlot *slot = GetFileSlot(file);
+    if (FsTmpPath(slot->Entry.Drive, slot->Entry.EfsPath)) return 0;
     if (FsFlushWrites()) return 0;
     errno = EIO;
     return -1;
@@ -957,16 +967,16 @@ int stat(const char *file, struct stat *st) {
         return -1;
     }
 
-    st->st_dev = entry.Drive;
+    st->st_dev = FsTmpPath(entry.Drive, entry.EfsPath) ? OS_TMPFS_DEV : entry.Drive;
     st->st_mode = entry.IsDirectory ? (S_IFDIR | 0755) :
                   (S_IFREG | ((entry.Attributes & 0x01) ? 0444 : 0666));
-    if (FsIsEfs(entry.Drive)) {
+    if (entry.EfsPath[0]) {
         st->st_mode=(entry.IsDirectory ? S_IFDIR : S_IFREG)|entry.permissions;
         st->st_uid=entry.uid;
         st->st_gid=entry.gid;
     }
     st->st_size    = entry.IsDirectory ? 0 : (off_t)entry.FileSize;
-    st->st_mtime   = FsIsEfs(entry.Drive) ? (time_t)entry.EfsModified : FatEntryWriteTime(&entry);
+    st->st_mtime   = entry.EfsPath[0] ? (time_t)entry.EfsModified : FatEntryWriteTime(&entry);
     st->st_blksize = 512;
     st->st_blocks  = FsBlocks(&entry);
     return 0;
@@ -1368,7 +1378,13 @@ int rename(const char *oldpath, const char *newpath) {
 
         FsDirEntry target;
         if (FsPathDrive(oldpath) != FsPathDrive(newpath)) { errno = EXDEV; return -1; }
-        if (!FsIsEfs(src.Drive) && FsFindPath((const CHAR8 *)newpath, &target)) {
+        char dest[256];
+        if (!FsResolvePath(newpath,dest)) { errno = ENOENT; return -1; }
+        if (FsTmpPath(src.Drive,src.EfsPath) != FsTmpPath(dest[0]-'A',dest+2)) {
+            errno = EXDEV;
+            return -1;
+        }
+        if (!src.EfsPath[0] && FsFindPath((const CHAR8 *)newpath, &target)) {
             if (target.Attributes & 0x01) { // Read-only attribute
                 errno = EACCES;
                 return -1;
@@ -1451,28 +1467,6 @@ uint32_t OverlayListDir(const char *dirPath, FsDirEntry *outEntries, uint32_t ma
         count++;
     }
     return count;
-}
-
-void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset) {
-    (void)addr; (void)prot; (void)flags; (void)fd; (void)offset;
-    // Align to 4KB page boundary from your BootInfo heap
-    size_t aligned = (length + 4095) & ~(size_t)4095;
-    void *ptr = malloc(aligned + 4096);
-    if (!ptr) { errno = ENOMEM; return MAP_FAILED; }
-    uintptr_t page = ((uintptr_t)ptr + 4095) & ~(uintptr_t)4095;
-    memset((void *)page, 0, aligned);
-    return (void *)page;
-}
-
-int munmap(void *addr, size_t length) {
-    (void)addr; (void)length;
-    // If tracking raw malloc pointers in a small table, call free(raw_ptr) here
-    return 0;
-}
-
-int mprotect(void *addr, size_t len, int prot) {
-    (void)addr; (void)len; (void)prot;
-    return 0; // Safe no-op in interpreter-only mode
 }
 
 void *zcalloc(void *opaque, unsigned items, unsigned size) {

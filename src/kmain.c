@@ -28,7 +28,10 @@
 extern int RunDosProgram(int argc, char **argv);
 extern const char *GetCurrentWorkingDir(void);
 extern volatile BOOLEAN gInEmu2; // Expose from syscalls.c
-extern int RunJavaClass(int argc, char **argv);
+
+
+static int ioWorker=-1;
+int ProcWorkerId(void) { return ioWorker; }
 
 static void FatFlushThread(void *arg) {
     (void)arg;
@@ -243,60 +246,7 @@ static int RunDosArgv(int argc, char **argv, int programIndex) {
     return rc;
 }
 
-// Snapshot the script before running it. Commands can change the current
-// drive, launch other programs or replace the file while it is executing.
-#define AUTOEXEC_LIMIT (32 * 1024)
-static char autoexec[AUTOEXEC_LIMIT + 1];
-
-static char *LoadAutoexec(void) {
-    FsDirEntry entry;
-    if (!FsFindPath((const CHAR8 *)"\\AUTOEXEC.BAT", &entry) || entry.IsDirectory ||
-        !entry.FileSize) return NULL;
-    if (entry.FileSize > AUTOEXEC_LIMIT) {
-        printf("AUTOEXEC.BAT exceeds 32 KiB, skipping.\n");
-        return NULL;
-    }
-    if (FsReadFile(&entry, autoexec, entry.FileSize) != entry.FileSize ||
-        memchr(autoexec, 0, entry.FileSize)) {
-        printf("Cannot read AUTOEXEC.BAT as text.\n");
-        return NULL;
-    }
-    autoexec[entry.FileSize] = 0;
-    char *eof = strchr(autoexec, 0x1a);
-    if (eof) *eof = 0;
-    return autoexec;
-}
-
-static BOOLEAN NextAutoexecLine(char **cursor, char line[BOOT_LINE_SIZE], BOOLEAN *echo) {
-    while (*cursor && **cursor) {
-        char *cmd = *cursor;
-        char *end = cmd + strcspn(cmd, "\r\n");
-        *cursor = *end ? end + 1 : end;
-        while (end > cmd && (end[-1] == ' ' || end[-1] == '\t')) --end;
-        *end = 0;
-        while (*cmd == ' ' || *cmd == '\t') ++cmd;
-        BOOLEAN quiet = *cmd == '@';
-        if (quiet) ++cmd;
-        while (*cmd == ' ' || *cmd == '\t') ++cmd;
-        if (!*cmd || !strncmp(cmd, "::", 2) ||
-            (!strncasecmp(cmd, "rem", 3) && (!cmd[3] || isspace((unsigned char)cmd[3]))))
-            continue;
-        if (strlen(cmd) >= BOOT_LINE_SIZE) {
-            printf("AUTOEXEC.BAT: command too long, skipping line.\n");
-            continue;
-        }
-        if (*echo && !quiet) printf("%s\n", cmd);
-        if (!strcasecmp(cmd, "echo off") || !strcasecmp(cmd, "echo on")) {
-            *echo = !strcasecmp(cmd, "echo on");
-            continue;
-        }
-        strcpy(line, cmd);
-        return TRUE;
-    }
-    return FALSE;
-}
-
-// DOS batch and boot-menu syntax is retained for startup commands.
+// Boot-menu commands run before userland init.
 static int runCommand(char *line, int service) {
     do {
         if (line[0] && line[1] == ':' && !line[2]) {
@@ -325,7 +275,7 @@ static int runCommand(char *line, int service) {
                 IpStop();
             NetCommand(line + (line[3] ? 4 : 3));
         } else if (!strcasecmp(line, "help")) {
-            printf("Available commands: ver, help, net [test|off], dhcp, dns HOST, ntp [HOST [local [gateway]]], setup.exe, cls, echo, dir [path], type, copy, mkdir, del, ren, cd, C:, D:, dos, java, cpu [386|486], video [vga|voodoo3], bootc [rw]\n");
+            printf("Available commands: ver, help, net [test|off], dhcp, dns HOST, ntp [HOST [local [gateway]]], setup.exe, cls, echo, dir [path], type, copy, mkdir, del, ren, cd, C:, D:, dos, cpu [386|486], video [vga|voodoo3], bootc [rw]\n");
         } else if (!strncasecmp(line, "video", 5) && (!line[5] || line[5] == ' ')) {
             if (!strcasecmp(line, "video voodoo3")) v3_enabled = 1;
             else if (!strcasecmp(line, "video vga")) v3_enabled = 0;
@@ -399,30 +349,6 @@ static int runCommand(char *line, int service) {
             NetShutdown();
             printf("Bye!");
             return 1;
-        } else if (strncasecmp(line, "java", 4) == 0 && (line[4] == '\0' || line[4] == ' ' || line[4] == '\t')) {
-            // Preserve DOS backslashes and allow quoted JAR names and arguments.
-            char *jargv[BOOT_LINE_SIZE / 2 + 1];
-            int jargc = 0;
-            char *src = line, *dst = line;
-            int quoted = 0;
-            while (*src) {
-                while (*src == ' ' || *src == '\t') ++src;
-                if (!*src) break;
-                jargv[jargc++] = dst;
-                while (*src) {
-                    char c = *src++;
-                    if (c == '"') quoted = !quoted;
-                    else if (!quoted && (c == ' ' || c == '\t')) break;
-                    else *dst++ = c;
-                }
-                *dst++ = 0;
-            }
-            if (quoted) {
-                printf("Unclosed quote in Java command\n");
-                continue;
-            }
-            int status = RunJavaClass(jargc, jargv);
-            if (status) printf("[Java exited with code %d]\n", status);
         } else if (line[0] != '\0') {
             if (service) { errno=EINVAL; return -1; }
             char *argv[16];
@@ -467,7 +393,7 @@ static int runCommand(char *line, int service) {
 int ShellCommand(char *line) {
     static const char *const commands[] = {
         "net","ntp","dns","dhcp","ver","cls","dir","copy",
-        "del","ren","mkdir","dos","java","video","cpu","bootc"
+        "del","ren","mkdir","dos","video","cpu","bootc"
     };
     size_t n = strcspn(line," ");
     for (unsigned i=0; i<sizeof commands/sizeof *commands; ++i) {
@@ -507,7 +433,7 @@ int KernelShell(const BootInfo *info) {
 
     ThreadInit();
     KbdStartWorker();
-    if (diskMounted && ThreadCreate(FatFlushThread, NULL, 16384) < 0)
+    if (diskMounted && (ioWorker=ThreadCreate(FatFlushThread, NULL, 16384)) < 0)
         printf("WARNING: FAT write-back thread unavailable.\n");
 
     IpBoot();
@@ -518,13 +444,6 @@ int KernelShell(const BootInfo *info) {
         shellPanic("not found");
 
     char line[BOOT_LINE_SIZE];
-    BOOLEAN echo = TRUE;
-    char *script = LoadAutoexec();
-    while (NextAutoexecLine(&script,line,&echo)) {
-        int rc=runCommand(line,0);
-        if (rc>0) return 0;
-        if (rc<0) break;
-    }
     const BootCommands *startup=&info->Startup;
     for (unsigned i=0; startup->count<=BOOT_LINES && i<startup->count; ++i) {
         memcpy(line,startup->line[i],sizeof line);
@@ -540,11 +459,9 @@ int KernelShell(const BootInfo *info) {
         if (rc<0) break;
     }
 
-    FsSerialPrintf("Starting /bin/sh.exe\n");
-    int rc=UserStartShell();
-    if (rc<0) shellPanic(rc==-1 ? "not found or unreadable" : "could not start");
-    IpStop();
-    NetShutdown();
-    (void)FsFlushWrites();
-    return rc;
+    FsSerialPrintf("Starting /bin/RUNIT.EXE as PID 1\n");
+    int rc=UserStartInit();
+    FsSerialPrintf("Kernel panic: runit failed or exited (%d)\n",rc);
+    printf("Kernel panic: /bin/RUNIT.EXE failed or exited (%d)\n",rc);
+    for (;;) __asm__ volatile("cli; hlt");
 }

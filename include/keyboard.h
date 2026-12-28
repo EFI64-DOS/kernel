@@ -13,6 +13,7 @@ typedef struct KbdStream {
 
 KbdStream *KbdSwitchStream(KbdStream *next);
 void KbdSecret(int enabled);
+void KbdBeginDesktop(void);
 int KbdPollEvent(KbdEvent *event);
 
 #define KBD_DATA_PORT   0x60
@@ -21,6 +22,7 @@ int KbdPollEvent(KbdEvent *event);
 
 UINT8 MousePoll(INT32 *dx, INT32 *dy);
 VOID MouseDiscardPending(VOID);
+int KbdWorkerId(void);
 VOID KbdStartWorker(VOID);
 VOID KbdTimerInterrupt(VOID);
 VOID KbdInit(VOID);
@@ -30,4 +32,5 @@ CHAR8 KbdGetChar(VOID);
 BOOLEAN KbdTryGetChar(CHAR8 *OutChar);
 size_t ConsoleReadLine(char *buf, size_t maxLen);
 
+int KbdReadable(void);
 #endif //EFI64_DOS_KEYBOARD_H

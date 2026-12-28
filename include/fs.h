@@ -40,6 +40,7 @@ int FsSystemDisk(void); // -1 for CD, -2 when the source could not be identified
 BOOLEAN FsReadEsp(UINT32 sector, UINT32 count, VOID *buffer);
 unsigned FsFatCount(void); // Fixed disk volume count, including EFS (DOS CD offset)
 BOOLEAN FsIsEfs(unsigned drive);
+BOOLEAN FsTmpPath(unsigned drive, const char *normalizedPath);
 unsigned FsDriveCount(void);
 int FsPathDrive(const char *path);
 BOOLEAN FsSelectFat(unsigned drive);
@@ -68,7 +69,8 @@ UINT32  FsReadFile(const FsDirEntry *Entry, VOID *Buffer, UINT32 MaxBytes);
 // Physical FAT write operations
 enum { ACCESS_PARENT=1, ACCESS_CREATE=2 };
 int FsLoginRequired(void);
-int FsPublishAccounts(const char *data,size_t len);
+int FsEnsureHome(const char *path,unsigned uid,unsigned gid);
+int FsPublishAccounts(int secret,const char *data,size_t len);
 int FsAccess(const char *path,unsigned need,unsigned options);
 int FsSetOwnerMode(const char *path,int owner,int group,int mode);
 BOOLEAN FsCreateMode(const CHAR8 *path, BOOLEAN directory, FsDirEntry *out,unsigned mode);

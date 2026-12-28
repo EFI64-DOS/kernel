@@ -81,10 +81,19 @@ x64_exception_common:
     movq 120(%r12), %rcx      # vector
     leaq 128(%r12), %rdx      # error code, RIP, CS, RFLAGS
     cld
+    leaq 32(%rsp),%r8
     call X64ExceptionDispatch
     fxrstor64 0x20(%rsp)
     movq %r12, %rsp
 
+    jmp restoreException
+# Only a kernel-owned snapshot of an interrupted Ring 3 frame reaches here.
+.global UserRestoreSignal
+UserRestoreSignal:
+    cli
+    fxrstor64 (%rcx)
+    leaq 512(%rcx),%rsp
+restoreException:
     popq %r15
     popq %r14
     popq %r13

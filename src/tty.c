@@ -3,6 +3,7 @@
 #include "user.h"
 #include "thread.h"
 #include "fs.h"
+#include "keyboard.h"
 #include <stdio.h>
 
 static unsigned visible, current;
@@ -53,6 +54,7 @@ void TtyService(void) {
         }
         started[tty] = 1;
     }
+    MouseDiscardPending();
     visible = tty;
     ConsolePresent(tty);
     FsSerialPrintf("Switched to tty%u\n",tty+1);
@@ -62,6 +64,6 @@ void TtyTick(void) {
     static unsigned ticks;
     if (enabled && ++ticks == 10) {
         ticks = 0;
-        ConsolePresent(visible);
+        if (!UserPresents(visible)) ConsolePresent(visible);
     }
 }

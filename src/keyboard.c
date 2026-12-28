@@ -44,10 +44,10 @@ static const UINT8 specialKeys[256] = {
     [0xd2] = KBD_INSERT, [0xd3] = KBD_DELETE
 };
 
-static KbdStream *streams[TTY_COUNT];
+static KbdStream *streams[TTY_SLOTS];
 #define activeStream streams[TtyVisible()]
 static BOOLEAN held[256];
-static int secret[TTY_COUNT];
+static int secret[TTY_SLOTS];
 static UINT8 pauseIndex;
 
 static void KeyTransition(UINT8 key, BOOLEAN down) {
@@ -70,12 +70,15 @@ static struct {
     UINT8 head, tail;
     char lines[8][512];
     unsigned used;
-} inputs[TTY_COUNT];
+} inputs[TTY_SLOTS];
 #define gKeyQueue inputs[TtyVisible()].chars
 #define gKeyHead inputs[TtyVisible()].head
 #define gKeyTail inputs[TtyVisible()].tail
 
 static void KbdQueuePush(CHAR8 c) {
+    // The foreground desktop consumes raw events. Do not replay its
+    // keystrokes into the line editor when it exits.
+    if (UserPresents(TtyVisible())) return;
     UINT8 next = gKeyTail + 1;
     if (next != gKeyHead) {
         gKeyQueue[gKeyTail] = c;
@@ -84,6 +87,7 @@ static void KbdQueuePush(CHAR8 c) {
 }
 
 static void KbdQueueStr(const char *s) {
+    if (UserPresents(TtyVisible())) return;
     // Publish the entire escape sequence or drop it on overflow.
     UINT8 tail = gKeyTail;
     while (*s) {
@@ -93,10 +97,21 @@ static void KbdQueueStr(const char *s) {
     gKeyTail = tail;
 }
 
-static BOOLEAN KbdQueuePop(CHAR8 *OutChar) {
-    if (gKeyHead == gKeyTail) return FALSE;
-    *OutChar = gKeyQueue[gKeyHead];
-    ++gKeyHead;
+void WindowInputReset(unsigned tty) {
+    memset(inputs+tty,0,sizeof inputs[tty]);
+}
+
+int WindowInput(unsigned tty,const char *bytes,unsigned size) {
+    __typeof__(*inputs) *q=inputs+tty;
+    if (size>(UINT8)(q->head-q->tail-1)) return 0;
+    while (size--) q->chars[q->tail++]=*bytes++;
+    return 1;
+}
+
+static BOOLEAN KbdQueuePop(CHAR8 *out) {
+    __typeof__(*inputs) *q=inputs+TtyCurrent();
+    if (q->head==q->tail) return FALSE;
+    *out=q->chars[q->head++];
     return TRUE;
 }
 
@@ -290,6 +305,8 @@ VOID KbdTimerInterrupt(VOID) {
     outb(0x20, 0x20); // master PIC EOI
 }
 
+int KbdWorkerId(void) { return inputWorker; }
+
 VOID KbdStartWorker(VOID) {
     inputWorker = ThreadCreateInterruptWorker(DrainInput);
     if (inputWorker < 0) return;
@@ -337,6 +354,18 @@ void KbdSecret(int enabled) {
     unsigned tty=TtyCurrent();
     secret[tty]=enabled;
     if (streams[tty]) streams[tty]->overflow=TRUE;
+    InputUnlock(flags);
+}
+
+void KbdBeginDesktop(void) {
+    UINT64 flags=InputLock();
+    KbdStream *stream=streams[TtyCurrent()];
+    if (stream) {
+        memset(stream,0,sizeof *stream);
+        // The Enter that started GUI may still be physically held.
+        stream->delivered[KBD_ENTER]=held[KBD_ENTER];
+        stream->overflow=TRUE;
+    }
     InputUnlock(flags);
 }
 
@@ -413,7 +442,7 @@ VOID KbdReset(VOID) {
 }
 
 BOOLEAN KbdTryGetChar(CHAR8 *OutChar) {
-    if (!OutChar || TtyCurrent()!=TtyVisible()) return FALSE;
+    if (!OutChar || (TtyCurrent()<TTY_COUNT && TtyCurrent()!=TtyVisible())) return FALSE;
     UINT64 flags = BeginRead();
     BOOLEAN available = KbdQueuePop(OutChar);
     InputUnlock(flags);
@@ -421,14 +450,14 @@ BOOLEAN KbdTryGetChar(CHAR8 *OutChar) {
 }
 
 int KbdTakeSignal(void) {
-    if (TtyCurrent()!=TtyVisible()) return 0;
+    if ((TtyCurrent()<TTY_COUNT && TtyCurrent()!=TtyVisible())) return 0;
     UINT64 flags = InputLock();
     int sig = 0;
-    for (UINT8 i = gKeyHead; i != gKeyTail; ++i) {
-        CHAR8 c = gKeyQueue[i];
+    for (UINT8 i = inputs[TtyCurrent()].head; i != inputs[TtyCurrent()].tail; ++i) {
+        CHAR8 c = inputs[TtyCurrent()].chars[i];
         sig = c == 3 ? SIGINT : c == 28 ? SIGQUIT : c == 26 ? SIGTSTP : 0;
         if (sig) {
-            gKeyHead = i + 1;
+            inputs[TtyCurrent()].head = i + 1;
             break;
         }
     }
@@ -460,8 +489,8 @@ size_t ConsoleReadLine(char *buf, size_t maxLen) {
     while (1) {
         CHAR8 c;
         while (1) {
-            if (!UserIsShell() && UserConsoleRead()) return SIZE_MAX-1;
-            if (TtyCurrent()==TtyVisible() && KbdTryGetChar(&c)) break;
+            if ((!UserIsShell() || TtyCurrent()>=TTY_COUNT) && UserConsoleRead()) return SIZE_MAX-1;
+            if (KbdTryGetChar(&c)) break;
             if (TtyCurrent()==TtyVisible()) IpPoll();
             ThreadYield();
         }
@@ -559,4 +588,12 @@ size_t ConsoleReadLine(char *buf, size_t maxLen) {
         if (c==16 || c==14) pos=len;
         moveLeft(len-pos);
     }
+}
+
+int KbdReadable(void) {
+    if (TtyCurrent()<TTY_COUNT && TtyCurrent()!=TtyVisible()) return 0;
+    UINT64 flags=BeginRead();
+    int ready=inputs[TtyCurrent()].head!=inputs[TtyCurrent()].tail;
+    InputUnlock(flags);
+    return ready;
 }

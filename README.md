@@ -8,12 +8,12 @@ The boot EFS is mounted first as `C:`. On GPT disks the kernel checks the GPT he
 
 ## Default shell
 
-Boot requires `C:/bin/sh.exe`. The kernel reports a missing shell on the console and serial port and halts. After processing AUTOEXEC.BAT and menu commands it starts BusyBox hush in Ring 3. Only that initial process gets access to kernel console commands and changes to the shared drive working directory. The capability is dropped across fork and exec.
+Boot requires `/bin/sh.exe` and `/bin/RUNIT.EXE`. After boot menu commands the kernel starts runit in Ring 3 as PID 1. It adopts orphan processes. The tty1 service requests a foreground console session before launching login or BusyBox. Other terminals start on demand.
 
 ## Ethernet and time
 
 The [net repository](https://github.com/EFI64-DOS/net) supplies the PCI HAL
-and polled Intel, Realtek and NVIDIA nForce Ethernet drivers. The kernel requests a DHCP lease on net0 before AUTOEXEC.BAT. Run `net` to inspect the adapters and `net off` to
+and polled Intel, Realtek and NVIDIA nForce Ethernet drivers. The kernel requests a DHCP lease on net0 before PID 1. Run `net` to inspect the adapters and `net off` to
 release them. See [network time](https://github.com/EFI64-DOS/system#network-time)
 for shell configuration.
 
@@ -65,13 +65,13 @@ The separately licensed data in `include/console_glyphs.h` is an ASCII bitmap su
    ownership. SYSRETQ uses sanitized flags and checks both return addresses.
 3. **Lifetime.** Shell launches and synchronous Spawn borrow the caller's
    thread. Fork creates a private kernel stack and page tables. Managed user
-   frames share references in [pmm.c](src/pmm.c). Writable leaves become
+   frames share references in [pmm.c](src/pmm.c). Private writable leaves become
    read-only CoW entries in both trees. A write fault or a kernel copy to a
    user buffer resolves sharing one page at a time. Read-only executable
    pages stay read-only and the terminal framebuffer stays shared.
    Exec prepares the replacement while the calling address space is active
    and releases the old image after returning to the supervisor stack.
-   [thread.c](src/thread.c) binds a private CR3 and RSP0 for each invocation,
+   [thread.c](src/thread.c) binds the address space and a private RSP0 for each invocation,
    including a nested spawn. Kernel workers use the boot root. A switch
    reloads CR3 only if the physical root changes. A user exception returns
    through the saved supervisor continuation with status 128 plus vector.
@@ -91,9 +91,9 @@ still yields cooperatively. There are no CPU quotas.
 [Virtual terminals](src/tty.c) start on demand with Ctrl-Alt-F1 through
 Ctrl-Alt-F12. Each owns a framebuffer, keyboard state and foreground
 process group. Threads inherit a terminal and a copy of the working
-directory. A terminal switch changes the display and keyboard focus while
+directory unless CLONE_FS shares it. A terminal switch changes the display and keyboard focus while
 the scheduler continues to run jobs on other terminals.
-The emulator, Java runtime and installer remain kernel components.
+The emulator and installer remain kernel components. Java runs in userland as `/bin/JAVA.EXE`.
 
 ## Devices and drive aliases
 
@@ -143,7 +143,7 @@ a terminal leader cannot fork and at most one eighth of the heap is free,
 the kernel targets the largest eligible job by image, stack and arena size
 across all terminals. The failed fork returns ENOMEM and can be retried.
 
-Exhausting a program's private Newlib arena still returns ENOMEM. Kernel-only
+Exhausting a program's private musl arena still returns ENOMEM. Kernel-only
 allocation failures retain their fatal diagnostic. See the test repository
 for the disposable QEMU pressure image.
 
@@ -161,7 +161,7 @@ python3 qemu/make_boot_disk.py "$d/legacy/fatboot.bin" "$d/BOOTX64.EFI" "$d/KERN
 qemu-system-x86_64 -m 512 -nic none -drive file="$d/process.img",format=raw,if=ide,snapshot=on
 ```
 
-Choose the DOS prompt, run `cp /bin/proc.exe /proc.exe` for the test’s relative exec and open calls, then run `proc $$` to verify that the parent PID matches BusyBox. Expect `PROCESS TEST PASS` and exit code
+Choose the DOS prompt and run `proc $$` from PATH to verify that the parent PID matches BusyBox. Expect `PROCESS TEST PASS` and exit code
 zero. The program re-executes itself and needs the exact filename above.
 
 The same probe project builds `PERM.EXE` and `SPIN.EXE`. Run `perm` as

@@ -4,7 +4,7 @@
 #include <sys/stat.h>
 
 // TTY minor numbers are one-based, including for inherited descriptors.
-enum { DEV_NONE, DEV_NULL=16, DEV_ZERO, DEV_RANDOM, DEV_URANDOM,
+enum { DEV_NONE, DEV_NULL=32, DEV_ZERO, DEV_RANDOM, DEV_URANDOM,
        DEV_DIR, MNT_DIR, DEV_MISSING };
 int DevLookup(const char *path);
 int DevList(int node,char *out,unsigned capacity);

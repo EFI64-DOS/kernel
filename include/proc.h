@@ -23,6 +23,8 @@ int UserPid(void);
 unsigned UserRunnable(void);
 void UserSample(void);
 void ProcTick(int user);
+int ProcWorkerId(void);
+void ProcCounters(uint64_t *,uint64_t *,uint64_t *,uint64_t *);
 void ProcNetworkPoll(void);
 int ProcPath(const char *path, char full[256]);
 int ProcList(const char *full, char *out, unsigned capacity);

@@ -9,7 +9,7 @@ enum { BATCH=32, BUCKETS=256 };
 typedef struct Batch {
     struct Batch *next, *available;
     unsigned used;
-    uint16_t refs[BATCH];
+    uint32_t refs[BATCH];
     _Alignas(4096) unsigned char data[BATCH][4096];
 } Batch;
 static Batch *buckets[BUCKETS], *available;
@@ -45,7 +45,7 @@ uintptr_t PmmFrame(const void *source) {
     return (uintptr_t)b->data[i];
 }
 
-static uint16_t *refs(Batch *b,uintptr_t pa) {
+static uint32_t *refs(Batch *b,uintptr_t pa) {
     return &b->refs[(pa-(uintptr_t)b->data)>>12];
 }
 unsigned PmmRefs(uintptr_t pa) { return *refs(owner(pa),pa); }

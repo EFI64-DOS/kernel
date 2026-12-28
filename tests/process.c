@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Build as PROC.EXE and run from the root of a writable disposable volume.
+// Install as /bin/PROC.EXE on a disposable volume.
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -88,11 +88,11 @@ int main(int argc, char **argv) {
         CHECK(fcntl(1, F_GETFD) == 0);
         char id[40];
         snprintf(id, sizeof id, "PID=%d", (int)getpid());
-        char *env[] = {"PATH=C:\\", "CHECK=ok", id, NULL};
+        char *env[] = {"PATH=C:/bin;C:/usr/bin", "CHECK=ok", id, NULL};
         char *args[] = {"PROC.EXE", "replaced", NULL};
         CHECK(execve("MISSING.EXE", args, env) == -1 && errno == ENOENT);
         CHECK(fcntl(8, F_GETFD) == FD_CLOEXEC);
-        execve("PROC.EXE", args, env);
+        execve("/bin/PROC.EXE", args, env);
         CHECK(0);
     }
     close(f[1]);
@@ -105,7 +105,7 @@ int main(int argc, char **argv) {
     close(f[0]);
     CHECK(write(f[1], "x", 1) == -1 && errno == EPIPE);
     close(f[1]);
-    int fd = open("PROC.EXE", O_RDONLY);
+    int fd = open("/bin/PROC.EXE", O_RDONLY);
     CHECK(fd >= 0 && (copy = dup(fd)) >= 0);
     CHECK(read(fd, data, 2) == 2 && read(copy, data + 2, 2) == 2 && !memcmp(data, "EDOS", 4));
     close(fd);
