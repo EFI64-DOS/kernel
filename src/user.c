@@ -18,6 +18,7 @@ enum { OS_WNOHANG=1, OS_WUNTRACED=2 };
 #include "fs.h"
 #include <errno.h>
 #include <stdlib.h>
+#include "proc.h"
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -36,8 +37,11 @@ typedef struct {
     int pid, parent, exited, status;
     int tty, pgid, leader, stopped, reportStop;
     uint32_t signals;
+    uint64_t start, ticks;
+    UserProcess *program;
+    char exitedName[64];
 } ProcessSlot;
-static ProcessSlot processes[64];
+static ProcessSlot processes[PROC_SLOTS];
 static int lastPid = 1;
 static int foregroundGroup[TTY_COUNT];
 
@@ -58,11 +62,51 @@ struct UserProcess {
     UserFd files[OS_FD_LIMIT];
     int error;
     unsigned depth;
+    int waiting, truncatedName;
+    ProcCommand command;
 };
 extern UserProcess *activeUser;
 extern int userEnabled;
 extern int UserEnter(int, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 extern _Noreturn void UserLeave(int);
+
+int UserPid(void) { return activeUser ? activeUser->slot->pid : 0; }
+
+unsigned UserRunnable(void) {
+    unsigned count=0;
+    for (unsigned i=0;i<PROC_SLOTS;i++) {
+        ProcessSlot *s=processes+i;
+        if (s->program && !s->stopped && !s->program->waiting) count++;
+    }
+    return count;
+}
+
+void UserSample(void) {
+    if (activeUser) activeUser->slot->ticks++;
+}
+
+// The scheduler switches only at explicit kernel yields or Ring 3 interrupts.
+// Copy a complete record here without yielding or walking a foreign CR3.
+int UserSnapshot(unsigned index, ProcInfo *out) {
+    if (index >= PROC_SLOTS) return 0;
+    ProcessSlot *s = processes + index;
+    if (!s->pid) return 0;
+    UserProcess *p = s->program;
+    *out = (ProcInfo){.pid=s->pid, .parent=s->parent, .group=s->pgid,
+        .tty=s->tty+1, .foreground=foregroundGroup[s->tty],
+        .state=s->exited ? 'Z' : s->stopped ? 'T' : p && p->waiting ? 'S' : 'R',
+        .ticks=s->ticks, .start=s->start};
+    for (unsigned i=0; i<PROC_SLOTS; i++)
+        if (processes[i].leader && processes[i].tty==s->tty)
+            out->session=processes[i].pid;
+    if (p) {
+        out->command=p->command;
+        out->bytes=PAGE_ROUND(p->size)+p->stack+PAGE_ROUND(p->heapSize)+ARG_SPACE+4096;
+    } else {
+        strcpy(out->command.name,s->exitedName);
+    }
+    return 1;
+}
 
 static int map(UserProcess *p, uintptr_t va, uintptr_t pa, size_t bytes, uint64_t flags) {
     for (size_t off = 0; off < bytes; off += 4096)
@@ -286,6 +330,7 @@ int UserStartShell(void) {
 static int listNames(const char *path, char *out, unsigned capacity) {
     FsDirEntry dir;
     char full[256];
+    if (ProcPath(path,full)) return ProcList(full,out,capacity);
     if (!FsResolvePath(path,full) || !FsFindPath((const CHAR8 *)full,&dir)) {
         errno=ENOENT;
         return -1;
@@ -294,6 +339,15 @@ static int listNames(const char *path, char *out, unsigned capacity) {
     FsDirEntry *entries=HeapTryAlloc(capacity*sizeof(*entries));
     if (!entries) { errno=ENOMEM; return -1; }
     unsigned count=FsListDir(&dir,entries,capacity);
+    int addProc=!strcmp(full,"C:/") && count<capacity;
+    for (unsigned i=0;addProc && i<count;i++) {
+        const CHAR8 *name=entries[i].LongName[0] ? entries[i].LongName : entries[i].Name;
+        if (!strcasecmp((const char *)name,"proc")) addProc=0;
+    }
+    if (addProc) {
+        memset(entries+count,0,sizeof(*entries));
+        strcpy((char *)entries[count++].Name,"proc");
+    }
     for (unsigned i=0;i<count;i++) {
         const CHAR8 *name=entries[i].LongName[0] ? entries[i].LongName : entries[i].Name;
         strncpy(out+i*256,(const char *)name,255);
@@ -433,6 +487,20 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
         if (stringOk(p, a, 512) && VALID(b, sizeof(struct stat), 1))
             return f->Stat((char *)a, (void *)b);
         break;
+    case SYS_KILL_NAMED: {
+        // A named request may span terminals on this single-user system.
+        // Recheck the loaded image name and protect terminal leaders.
+        if (!stringOk(p,c,64)) break;
+        ProcessSlot *q=findPid((int)a);
+        if (!q || !q->program || q->program->truncatedName ||
+            strcasecmp(q->program->command.name,(char *)c))
+            return jobError(p,ESRCH);
+        if (q->leader || q==p->slot) return jobError(p,EPERM);
+        if (b>=NSIG) return jobError(p,EINVAL);
+        queueSignal(q,(int)b);
+        if (q->stopped && (b==SIGTERM || b==SIGHUP)) queueSignal(q,SIGCONT);
+        return 0;
+    }
     case SYS_GETPGID: case SYS_SETPGID:
     case SYS_TCGETPGRP: case SYS_TCSETPGRP: case SYS_KILL:
         return groupCall(p,op,(int)a,(int)b);
@@ -468,6 +536,8 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
     case SYS_RENAME:
     case SYS_TOUCH: {
         if (!stringOk(p,a,256) || (op == SYS_RENAME && !stringOk(p,b,256))) break;
+        if (ProcPath((char *)a,NULL) || (op==SYS_RENAME && ProcPath((char *)b,NULL)))
+            return jobError(p,EROFS);
         char path[256], dest[256];
         FsDirEntry entry;
         if (!*(char *)a || !FsResolvePath((char *)a,path) ||
@@ -532,7 +602,10 @@ intptr_t syscall_dispatch(uintptr_t op, uintptr_t a, uintptr_t b, uintptr_t c) {
     if (op == SYS_ERROR)
         return p->error;
     p->error = 0;
+    p->waiting = op==SYS_SLEEP || op==SYS_WAITPID || op==SYS_READLINE ||
+                 op==SYS_READ || op==SYS_WRITE || op==SYS_SPAWN;
     intptr_t result = dispatch(p, op, a, b, c);
+    p->waiting = 0;
     if (result < 0 && !p->error)
         p->error = p->api.LastError();
     return result;
@@ -662,6 +735,9 @@ static ProcessSlot *newSlot(int parent) {
         ProcessSlot *owner=findPid(parent);
         processes[i] = (ProcessSlot){.pid=lastPid,.parent=parent,.tty=TtyCurrent(),
             .pgid=owner ? owner->pgid : lastPid};
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC,&now);
+        processes[i].start=(uint64_t)now.tv_sec*PROC_HZ + now.tv_nsec/(1000000000/PROC_HZ);
         return &processes[i];
     }
     return NULL;
@@ -704,9 +780,11 @@ static int prepare(UserProcess *p, char *const argv[], char *const env[]) {
 static int run(UserProcess *p) {
     ProcessSlot *slot = p->slot;
     for (;;) {
+        slot->program = p;
         ThreadSpace old = ThreadBind((ThreadSpace){p->root, (uintptr_t)p->block + KSTACK, p});
         int rc = UserEnter(p->argc, PARAMS + offsetof(Params, argv), PARAMS, TOP - 40, USER_IMAGE + p->entry);
         ThreadBind(old);
+        slot->program = NULL;
         if (p->replacement) {
             UserProcess *next = p->replacement;
             next->slot = slot;
@@ -717,6 +795,7 @@ static int run(UserProcess *p) {
             p = next;
             continue;
         }
+        memcpy(slot->exitedName,p->command.name,sizeof slot->exitedName);
         slot->status = p->fault ? p->fault : (rc & 255) << 8;
         discard(p);
         // PID 1 reaps orphans automatically. Retain live children until
@@ -749,6 +828,8 @@ static int forkProcess(UserProcess *p) {
     if (!child) goto nomem;
     *child = (UserProcess){.api = p->api, .depth = p->depth, .size = p->size,
                            .stack = p->stack, .entry = p->entry};
+    child->command = p->command;
+    child->truncatedName = p->truncatedName;
     child->signalEntry = p->signalEntry;
     child->raw = p->raw;
     child->image = VmmAllocate(p->size);
@@ -778,6 +859,7 @@ static int forkProcess(UserProcess *p) {
         p->error = EAGAIN;
         return -1;
     }
+    child->slot->program=child;
     return child->slot->pid;
 nomem:
     discard(child);
@@ -808,6 +890,25 @@ int UserRun(void *image, size_t size, uint8_t *permissions, size_t entry, size_t
     if (rc) {
         discard(p);
         return rc;
+    }
+    const char *base=path ? path : "unknown";
+    for (const char *s=base; *s; ++s)
+        if (*s=='/' || *s=='\\' || *s==':') base=s+1;
+    ProcCommand *cmd=&p->command;
+    size_t n=strlen(base);
+    if (n>4 && !strcasecmp(base+n-4,".exe")) n-=4;
+    // Never signal a long executable through a truncated prefix.
+    if (n>=sizeof cmd->name) { p->truncatedName=1; n=sizeof cmd->name-1; }
+    for (size_t i=0;i<n;i++) {
+        unsigned char ch=base[i];
+        cmd->name[i]=ch<32 || ch==127 ? '?' : ch;
+    }
+    for (int i=0;i<p->argc && cmd->length<sizeof cmd->args;i++) {
+        size_t len=strlen(argv[i])+1;
+        if (len>sizeof cmd->args-cmd->length) len=sizeof cmd->args-cmd->length;
+        memcpy(cmd->args+cmd->length,argv[i],len);
+        cmd->length+=len;
+        cmd->args[cmd->length-1]=0;
     }
     if (replacing) {
         caller->replacement = p;

@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#pragma once
+#include <stdint.h>
+
+#define PROC_SLOTS 64
+#define PROC_HZ 250
+#define PROC_BUFSIZE 1024
+typedef struct {
+    char name[64], args[512];
+    unsigned length;
+} ProcCommand;
+
+typedef struct {
+    int pid, parent, group, tty, foreground, session;
+    char state;
+    uint64_t ticks, start, bytes;
+    ProcCommand command;
+} ProcInfo;
+
+int UserSnapshot(unsigned index, ProcInfo *out);
+int UserPid(void);
+unsigned UserRunnable(void);
+void UserSample(void);
+void ProcTick(int user);
+int ProcPath(const char *path, char full[256]);
+int ProcList(const char *full, char *out, unsigned capacity);
+int ProcRead(const char *full, char buf[PROC_BUFSIZE]);

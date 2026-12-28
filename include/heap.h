@@ -9,6 +9,7 @@
 
 void *HeapTryAlloc(size_t size);
 
+void HeapUsage(size_t *total,size_t *available);
 void HeapInit(const BootInfo *Info);
 
 #endif //EFI64_DOS_HEAP_H

@@ -1,5 +1,6 @@
 #include "user.h"
 #include "tty.h"
+#include "proc.h"
 #include "thread.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -128,6 +129,7 @@ void X64ExceptionDispatch(uint64_t vector, uint64_t *frame)
 {
     if (vector == 32) {
         KbdTimerInterrupt();
+        ProcTick((frame[2] & 3) == 3);
         TtyTick();
         // Preempt only user frames. The exception stub saved all GPRs,
         // FP state and the IRET frame on this thread's private stack.

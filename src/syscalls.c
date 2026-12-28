@@ -1,3 +1,4 @@
+#include "proc.h"
 #include "iso9660.h"
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -127,6 +128,13 @@ void HeapInit(const BootInfo *Info) {
     gHeapStart = (uint8_t *)(uintptr_t)Info->HeapBase;
     gHeapEnd   = gHeapStart + Info->HeapSize - 0x1000;
     gHeapCurr  = gHeapStart;
+}
+
+void HeapUsage(size_t *total,size_t *available) {
+    *total=gHeapEnd-gHeapStart;
+    *available=gHeapEnd-gHeapCurr;
+    for (AllocHeader *block=gFreeList;block;block=block->NextFree)
+        *available+=block->Size;
 }
 
 void *sbrk(ptrdiff_t incr) {
@@ -434,6 +442,24 @@ int open(const char *name, int flags, ...) {
     }
 
     BOOLEAN wantWrite = ((flags & O_WRONLY) || (flags & O_RDWR) || (flags & O_CREAT) || (flags & O_TRUNC)) ? TRUE : FALSE;
+    char full[256];
+    if (ProcPath(name,full)) {
+        if (wantWrite) { errno=EROFS; return -1; }
+        char data[PROC_BUFSIZE];
+        int size=ProcRead(full,data);
+        if (size<0) return -1;
+        int fd=AllocFileSlot();
+        if (fd<0) { errno=EMFILE; return -1; }
+        OpenFileSlot *slot=gOpenFiles+fd;
+        slot->DataCache=HeapTryAlloc(size+1);
+        if (!slot->DataCache) { errno=ENOMEM; return -1; }
+        memcpy(slot->DataCache,data,size);
+        slot->DataCache[size]=0;
+        slot->Capacity=size+1;
+        slot->Size=size;
+        slot->InUse=TRUE;
+        return fd;
+    }
     if (wantWrite && FsIsCdPath(name)) { errno = EROFS; return -1; }
     if (wantWrite) {
         FsDirEntry entry;
@@ -807,6 +833,16 @@ int stat(const char *file, struct stat *st) {
     }
     memset(st, 0, sizeof(struct stat));
 
+    char proc[256];
+    if (ProcPath(file,proc)) {
+        char data[PROC_BUFSIZE];
+        int size=ProcRead(proc,data);
+        if (size<0 && errno!=EISDIR) return -1;
+        st->st_mode=size<0 ? S_IFDIR|0555 : S_IFREG|0444;
+        st->st_size=size<0 ? 0 : size;
+        st->st_blksize=512;
+        return 0;
+    }
     // Root directory ("/", "\\", or "") is always a valid directory
     if (file[0] == '\0' || strcmp(file, "/") == 0 || strcmp(file, "\\") == 0) {
         st->st_mode    = S_IFDIR | 0755;
@@ -838,7 +874,7 @@ const OsFileApi NativeFiles = {
 };
 
 int chmod(const char *path, mode_t mode) {
-    if (FsIsCdPath(path)) { errno = EROFS; return -1; }
+    if (ProcPath(path,NULL) || FsIsCdPath(path)) { errno = EROFS; return -1; }
     if (!path) { errno = EINVAL; return -1; }
     if (!FsSetAttributes((const CHAR8 *)path, 1,
                            (mode & (S_IWUSR | S_IWGRP | S_IWOTH)) == 0)) {
@@ -994,7 +1030,7 @@ int _getpid(void)           { return getpid(); }
 
 int link(const char *old, const char *new)  { (void)old; (void)new; errno = EMLINK; return -1; }
 int unlink(const char *name) {
-    if (FsIsCdPath(name)) { errno = EROFS; return -1; }
+    if (ProcPath(name,NULL) || FsIsCdPath(name)) { errno = EROFS; return -1; }
     if (!name || !*name) {
         errno = EINVAL;
         return -1;
@@ -1106,7 +1142,7 @@ int ftruncate(int fd, off_t length) {
 }
 
 int mkdir(const char *path, mode_t mode) {
-    if (FsIsCdPath(path)) { errno = EROFS; return -1; }
+    if (ProcPath(path,NULL) || FsIsCdPath(path)) { errno = EROFS; return -1; }
     (void)mode;
     if (!path) {
         errno = EINVAL;
@@ -1118,7 +1154,7 @@ int mkdir(const char *path, mode_t mode) {
 }
 
 int rmdir(const char *path) {
-    if (FsIsCdPath(path)) { errno = EROFS; return -1; }
+    if (ProcPath(path,NULL) || FsIsCdPath(path)) { errno = EROFS; return -1; }
     if (!path) {
         errno = EINVAL;
         return -1;
@@ -1170,6 +1206,12 @@ int chdir(const char *path) {
     char target[256];
     FsDirEntry entry;
     if (!FsResolvePath(path, target)) { errno = ENOENT; return -1; }
+    if (ProcPath(target,NULL)) {
+        if (ProcList(target,NULL,0)<0) return -1;
+        currentDrive=2;
+        strcpy(gCwd,target+2);
+        return 0;
+    }
     RamFileEntry *ram = FindRamFile(target);
     if ((!ram || !ram->IsDirectory) &&
         (!FsFindPath((const CHAR8 *)target, &entry) || !entry.IsDirectory)) {
@@ -1186,7 +1228,7 @@ int rename(const char *oldpath, const char *newpath) {
         errno = EINVAL;
         return -1;
     }
-    if (FsIsCdPath(oldpath) || FsIsCdPath(newpath)) {
+    if (ProcPath(oldpath,NULL) || ProcPath(newpath,NULL) || FsIsCdPath(oldpath) || FsIsCdPath(newpath)) {
         errno = EROFS;
         return -1;
     }

@@ -91,6 +91,19 @@ directory. A terminal switch changes the display and keyboard focus while
 the scheduler continues to run jobs on other terminals.
 The emulator, Java runtime and installer remain kernel components.
 
+## Process monitoring
+
+[proc.c](src/proc.c) serves snapshots of native processes across all
+virtual terminals. Process records are copied without switching CR3.
+The PIT samples Ring 3 execution and runnable counts at 250 Hz. The
+load averages use one-second exponential updates. See the
+[process file formats](https://github.com/EFI64-DOS/system/blob/main/NATIVE_C.md#process-files).
+
+Ordinary signals stay within the caller's terminal. `SYS_KILL_NAMED`
+allows a named signal across terminals on this single-user OS. The
+kernel checks the current executable name and rejects terminal leaders,
+the calling process and names that would be truncated.
+
 ## Process regression program
 
 Build `tests/process.c` as `PROC.EXE` with the updated SDK using

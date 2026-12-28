@@ -217,7 +217,7 @@ int ExecPeProgram(const char *path, char *const argv[]) {
             }
         }
     }
-    rc = UserRun(image, size, perm, opt->AddressOfEntryPoint, stack, argv, &api, NULL);
+    rc = UserRun(image, size, perm, opt->AddressOfEntryPoint, stack, argv, &api, path);
     image = perm = NULL; // ownership transferred to UserRun
 done:
     free(perm);
