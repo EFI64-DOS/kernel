@@ -34,6 +34,8 @@ int UserForeground(void);
 int UserConsoleRead(void);
 int UserInterrupted(void);
 int UserIsShell(void);
+int IsDosExecutable(const char *path);
+int RunDosArgv(int argc, char *const *argv, int programIndex);
 int UserRaw(void);
 void UserTimer(uint64_t *frame,const void *fx);
 void UserFault(unsigned vector, uint64_t error, uint64_t rip, uint64_t address);

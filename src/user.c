@@ -104,7 +104,7 @@ struct UserProcess {
     int pending, raw, secret;
     unsigned authenticated, targetUid, targetGid;
     char authenticatedName[32];
-    int argc, loading, fault, shell, setupClient;
+    int argc, loading, fault, shell, dosChild, setupClient;
     AddressSpace *mm;
     FileGroup *group;
     UserFd *files;
@@ -1091,6 +1091,24 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
         if (p->error) return -1;
         // The loader stages a new image without switching CR3. Only leave
         // the old image after the loader has unwound and released its buffers.
+        // The DOS emulator remains restricted to the authenticated root shell.
+        // Run it synchronously in the forked shell child, never as a PE image.
+        if ((p->shell || p->dosChild) && !UserUid() && !FsAccess((char *)a,1,0) &&
+            IsDosExecutable((char *)a)) {
+            char *args[16] = {(char *)a};
+            char *const *in = (char *const *)b;
+            int n = 1;
+            if (in && in[0]) {
+                while (in[n]) {
+                    if (n == 15) return jobError(p,E2BIG);
+                    args[n] = in[n];
+                    n++;
+                }
+            }
+            int status = RunDosArgv(n,args,0);
+            FsFlushWrites();
+            UserLeave(status < 0 ? 126 : status);
+        }
         p->loading = 1;
         p->execEnv = (char *const *)c;
         int rc = api->Spawn((char *)a, (char *const *)b);
@@ -1647,6 +1665,7 @@ static int cloneProcess(UserProcess *p,const OsClone *r) {
     if (!child) goto nomem;
     *child=(UserProcess){.api=p->api,.depth=p->depth,.size=p->size,
         .stack=p->stack,.entry=p->entry,.argc=-1,.command=p->command,
+        .dosChild=!(flags&CLONE_VM) && (p->shell || p->dosChild),
         .truncatedName=p->truncatedName,.signalEntry=p->signalEntry,
         .sigreturn=p->sigreturn,.mask=p->mask,.raw=p->raw,
         .fs=(flags&CLONE_SETTLS)?r->tls:p->fs,.gs=p->gs,
@@ -1725,7 +1744,8 @@ int UserRun(void *image, size_t size, uint8_t *permissions, size_t entry, size_t
     p->setupClient = path && FsResolvePath(path, resolved) &&
                      !strcasecmp(resolved, "C:/usr/bin/SETUP.EXE");
     if (replacing && !UserUid() && path && FsResolvePath(path,resolved) &&
-        !strcasecmp(resolved,"C:/bin/sh.exe")) p->shell=1;
+        (!strcasecmp(resolved,"C:/bin/sh.exe") ||
+         !strcasecmp(resolved,"C:/bin/bash.exe"))) p->shell=1;
     int rc = prepare(p, argv, replacing ? caller->execEnv : NULL, dynamic, dynBytes);
     if (rc) {
         discard(p);

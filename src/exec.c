@@ -101,7 +101,50 @@ static char ApiGetChar(void) {
     return (char)KbdGetChar();
 }
 
+static int loadProgram(const char *path, char *const argv[], unsigned depth);
+
 int ExecPeProgram(const char *path, char *const argv[]) {
+    return loadProgram(path,argv,0);
+}
+
+// Keep the argument vector on the heap. Each level can add an interpreter
+// argument and a script path. The loader copies both before returning.
+static int script(char *line, const char *path, char *const argv[], unsigned depth) {
+    if (depth >= 4) { errno=ELOOP; return -1; }
+    char *interpreter=line+strspn(line," \t");
+    if (!*interpreter) return -2;
+    char *arg=interpreter+strcspn(interpreter," \t");
+    if (*arg) *arg++=0;
+    arg+=strspn(arg," \t");
+    char *end=arg+strlen(arg);
+    while (end>arg && (end[-1]==' ' || end[-1]=='\t')) *--end=0;
+    char **args=HeapTryAlloc(513*sizeof(*args));
+    if (!args) return -3;
+    unsigned n=0;
+    args[n++]=interpreter;
+    if (*arg) args[n++]=arg;
+    args[n++]=(char *)path;
+    if (argv && argv[0]) {
+        for (unsigned i=1;argv[i];i++) {
+            if (n==512) { free(args); return -4; }
+            args[n++]=argv[i];
+        }
+    }
+    args[n]=NULL;
+    char exe[520];
+    if (FsAccess(interpreter,1,0)==ENOENT && !strchr(strrchr(interpreter,'/') ?
+        strrchr(interpreter,'/')+1 : interpreter,'.')) {
+        snprintf(exe,sizeof exe,"%s.exe",interpreter);
+        interpreter=exe;
+    }
+    int rc=loadProgram(interpreter,args,depth+1);
+    int saved=errno;
+    free(args);
+    errno=saved;
+    return rc;
+}
+
+static int loadProgram(const char *path, char *const argv[], unsigned depth) {
     if (!path || !*path) {
         return -1;
     }
@@ -113,6 +156,18 @@ int ExecPeProgram(const char *path, char *const argv[]) {
         return -1;
     }
 
+    if (fgetc(f)=='#' && fgetc(f)=='!') {
+        char line[512];
+        int c;
+        unsigned n=0;
+        while ((c=fgetc(f))!=EOF && c!='\n' && c!='\r') {
+            if (!c || n==sizeof line-1) { fclose(f); return -2; }
+            line[n++]=(char)c;
+        }
+        line[n]=0;
+        fclose(f);
+        return script(line,path,argv,depth);
+    }
     fseek(f, 0, SEEK_END);
     long fileSize = ftell(f);
     fseek(f, 0, SEEK_SET);

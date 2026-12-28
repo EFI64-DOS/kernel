@@ -173,9 +173,8 @@ static int HasExtension(const char *path, const char *extension) {
     return *dot == '\0' && *extension == '\0';
 }
 
-static int IsDosExecutable(const char *path) {
+int IsDosExecutable(const char *path) {
     if (HasExtension(path, ".COM")) return 1;
-    if (!HasExtension(path, ".EXE")) return 0;
 
     FILE *file = fopen(path, "rb");
     if (!file) return 0;
@@ -214,6 +213,8 @@ static int IsDosExecutable(const char *path) {
 static int ResolveExecutableName(const char *name, char *resolved, size_t capacity) {
     if (HasExtension(name, ".COM") || HasExtension(name, ".EXE")) return 0;
 
+    FILE *exact = fopen(name,"rb");
+    if (exact) { fclose(exact); return 0; }
     static const char *extensions[] = { ".EXE", ".COM" };
     for (size_t i = 0; i < sizeof(extensions) / sizeof(extensions[0]); i++) {
         int written = snprintf(resolved, capacity, "%s%s", name, extensions[i]);
@@ -227,7 +228,7 @@ static int ResolveExecutableName(const char *name, char *resolved, size_t capaci
     return 0;
 }
 
-static int RunDosArgv(int argc, char **argv, int programIndex) {
+int RunDosArgv(int argc, char *const *argv, int programIndex) {
     char *dosArgv[17];
     int dosArgc = 1;
     dosArgv[0] = "emu2";

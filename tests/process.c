@@ -34,7 +34,7 @@ int main(int argc, char **argv) {
     }
     int f[2], status;
     pid_t me = getpid();
-    // BusyBox is a user process. PID 1 handles boot commands and orphans.
+    // Bash is a user process. PID 1 handles boot commands and orphans.
     CHECK(me > 1 && getppid() > 0 && getppid() != me);
     if (argc == 2) CHECK(getppid() == atoi(argv[1]));
     CHECK(pipe(f) == 0);

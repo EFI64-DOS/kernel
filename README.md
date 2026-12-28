@@ -8,7 +8,7 @@ The boot EFS is mounted first as `C:`. On GPT disks the kernel checks the GPT he
 
 ## Default shell
 
-Boot requires `/bin/sh.exe` and `/bin/RUNIT.EXE`. After boot menu commands the kernel starts runit in Ring 3 as PID 1. It adopts orphan processes. The tty1 service requests a foreground console session before launching login or BusyBox. Other terminals start on demand.
+Boot requires `/bin/sh.exe` and `/bin/RUNIT.EXE`. After boot menu commands the kernel starts runit in Ring 3 as PID 1. It adopts orphan processes. The tty1 service requests a foreground console session before launching login or Bash. Other terminals start on demand.
 
 ## Ethernet and time
 
@@ -161,7 +161,7 @@ python3 qemu/make_boot_disk.py "$d/legacy/fatboot.bin" "$d/BOOTX64.EFI" "$d/KERN
 qemu-system-x86_64 -m 512 -nic none -drive file="$d/process.img",format=raw,if=ide,snapshot=on
 ```
 
-Choose the DOS prompt and run `proc $$` from PATH to verify that the parent PID matches BusyBox. Expect `PROCESS TEST PASS` and exit code
+Choose the DOS prompt and run `proc $$` from PATH to verify that the parent PID matches Bash. Expect `PROCESS TEST PASS` and exit code
 zero. The program re-executes itself and needs the exact filename above.
 
 The same probe project builds `PERM.EXE` and `SPIN.EXE`. Run `perm` as
