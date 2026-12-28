@@ -5,7 +5,10 @@
 #include "dev.h"
 #undef _MSC_VER
 #include "port_shadow.h"
-#include <openssl/evp.h>
+#include <mbedtls/sha256.h>
+#include <mbedtls/pkcs5.h>
+#include <mbedtls/platform_util.h>
+#include <mbedtls/constant_time.h>
 #include "clock.h"
 #include <stdio.h>
 #include <errno.h>
@@ -27,8 +30,8 @@ static int digest(char out[65],const char *salt,const char *password) {
     if (!n || n+m>sizeof data) return EINVAL;
     memcpy(data,salt,n);
     memcpy(data+n,password,m);
-    int rc=!EVP_Digest(data,n+m,result,NULL,EVP_sha256(),NULL);
-    OPENSSL_cleanse(data,sizeof data);
+    int rc=mbedtls_sha256(data,n+m,result,0);
+    mbedtls_platform_zeroize(data,sizeof data);
     if (rc) return EIO;
     hex(out,result,sizeof result);
     return 0;
@@ -95,10 +98,11 @@ static int convert(Accounts *db) {
 
 static int derive(char out[65],const char *salt,const char *password) {
     unsigned char hash[32];
-    int rc=!PKCS5_PBKDF2_HMAC(password,strlen(password),(const unsigned char *)salt,
-        strlen(salt),ROUNDS,EVP_sha256(),sizeof hash,hash);
+    int rc=mbedtls_pkcs5_pbkdf2_hmac_ext(MBEDTLS_MD_SHA256,
+        (const unsigned char *)password,strlen(password),(const unsigned char *)salt,
+        strlen(salt),ROUNDS,sizeof hash,hash);
     if (!rc) hex(out,hash,sizeof hash);
-    OPENSSL_cleanse(hash,sizeof hash);
+    mbedtls_platform_zeroize(hash,sizeof hash);
     return rc?EIO:0;
 }
 
@@ -111,8 +115,8 @@ static int verify(const char *stored,const char *password) {
     if (strlen(stored)!=97 || stored[32]!='$') return EACCES;
     memcpy(salt,stored,32); salt[32]=0;
     int rc=old?digest(check,salt,password):derive(check,salt,password);
-    if (!rc && CRYPTO_memcmp(check,stored+33,64)) rc=EACCES;
-    OPENSSL_cleanse(check,sizeof check);
+    if (!rc && mbedtls_ct_memcmp(check,stored+33,64)) rc=EACCES;
+    mbedtls_platform_zeroize(check,sizeof check);
     return rc;
 }
 
@@ -318,7 +322,7 @@ static int processAccount(unsigned op,OsAccount *a) {
         else rc=load(&db->secrets,"C:/etc/shadow",1);
     }
     if (!rc) rc=update(db,a,op,create,legacy);
-    OPENSSL_cleanse(db,sizeof *db);
+    mbedtls_platform_zeroize(db,sizeof *db);
     free(db);
     return rc;
 }
