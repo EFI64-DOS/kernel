@@ -308,6 +308,7 @@ int KernelShell(const BootInfo *info) {
     if (diskMounted && ThreadCreate(FatFlushThread, NULL, 16384) < 0)
         printf("WARNING: FAT write-back thread unavailable.\n");
 
+    IpBoot();
     printf("Welcome to EFI64-DOS!\n\n");
 
     const BootCommands *startup = &info->Startup;

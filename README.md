@@ -9,12 +9,12 @@ The boot EFS is mounted first as `C:`. On GPT disks the kernel checks the GPT he
 ## Ethernet and time
 
 The [net repository](https://github.com/EFI64-DOS/net) supplies the PCI HAL
-and polled Intel, Realtek and NVIDIA nForce Ethernet drivers. Run `net` to open the adapters and `net off` to
+and polled Intel, Realtek and NVIDIA nForce Ethernet drivers. The kernel requests a DHCP lease on net0 before AUTOEXEC.BAT. Run `net` to inspect the adapters and `net off` to
 release them. See [network time](https://github.com/EFI64-DOS/system#network-time)
 for shell configuration.
 
 The sibling [lwIP port](https://github.com/EFI64-DOS/lwip) handles DHCP, DNS
-and IPv4. Run `ntp pool.ntp.org` to acquire a lease, resolve the hostname
+and IPv4. Run `ntp pool.ntp.org` to use DHCP, resolve the hostname
 and synchronize. Kernel callers can use [NtpQueryHost](include/ntp.h) for a
 UTC sample or `NtpQuery` for explicit IPv4 settings. Both return zero on
 success or a negative errno and leave the clock unchanged. Serialize access
