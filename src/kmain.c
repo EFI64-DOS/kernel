@@ -422,7 +422,9 @@ int KernelShell(const BootInfo *info) {
     BOOLEAN disks = DiskControllerInit();
     if (disks) printf("Storage initialized (Bus=%d)\n", DiskGetActiveBus());
     BOOLEAN cdMounted = IsoMount(cdBoot);
-    BOOLEAN diskMounted = FsMount(cdBoot, info->Startup.volumeId);
+    BOOLEAN diskMounted = FsMount(cdBoot, info->Startup.volumeId,
+        (const void *)(((UINT64)info->Startup.mediaHigh<<32)|info->Startup.mediaLow),
+        info->Startup.mediaSectors);
     if (diskMounted) {
         for (unsigned i=0; i<FsFatCount(); ++i)
             printf("%c: %s volume mounted%s\n", 'C'+i, FsIsEfs(i+2) ? "EFS" : "FAT",

@@ -105,6 +105,15 @@ int VmmMapPage(uint64_t root, uint64_t va, uint64_t pa, uint64_t flags) {
 #define MANAGED (1ull<<10)
 #define SHARED (1ull<<11)
 
+// The library cache owns a separate reference. A later mprotect to RW
+// therefore breaks sharing through the usual managed-page CoW path.
+int VmmMapCode(uint64_t root,uint64_t va,uintptr_t frame) {
+    if (!VmmMapPage(root,va,frame,VM_USER)) return 0;
+    PmmRetain(frame);
+    *leaf(root,va,0)|=MANAGED;
+    return 1;
+}
+
 int VmmPrivate(uint64_t root,uint64_t va,const void *data,uint64_t flags) {
     uintptr_t pa=PmmFrame(data);
     if (!pa) return 0;
@@ -473,6 +482,7 @@ fail:
     return -err;
 }
 int MapCopy(AddressSpace *dst,AddressSpace *src) {
+    if (!LinkCopy(dst,src)) return 0;
     dst->bytes=src->bytes;
     dst->heapSize=src->heapSize;
     for (MappingFile *f=src->files;f;f=f->next) {
@@ -494,6 +504,7 @@ void MapRelease(AddressSpace *mm) {
         syncFile(f);
         unregisterFile(f);
     }
+    LinkRelease(mm);
     VmmDestroy(mm->root);
     free(mm);
 }

@@ -38,7 +38,7 @@ cmake --build cmake-build-debug --target KERNEL.EXE -j4
 
 ## License
 
-Original EFI64-DOS contributions use [GPL-2.0-only](LICENSE).
+Original EFI64-DOS contributions use [GPL-2.0-only OR GPL-3.0-or-later](LICENSE).
 
 [SIL Open Font License 1.1](licenses/OFL-Terminus.txt)
 

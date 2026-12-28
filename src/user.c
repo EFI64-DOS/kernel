@@ -1130,6 +1130,22 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
     case SYS_DUP2:
     case SYS_FCNTL:
         return FdCall(api, p->files, op, a, b, c);
+    case SYS_DLOPEN: {
+        if (a && !stringOk(p,a,256)) break;
+        char path[256];
+        if (a) memcpy(path,(const void *)a,strlen((const char *)a)+1);
+        intptr_t result=LinkOpen(p->mm,a ? path : NULL,b);
+        return result<0 ? jobError(p,-result) : result;
+    }
+    case SYS_DLSYM: {
+        if (!stringOk(p,b,128)) break;
+        intptr_t result=LinkSymbol(p->mm,a,(const char *)b);
+        return result<0 ? jobError(p,-result) : result;
+    }
+    case SYS_DLCLOSE: {
+        int err=LinkClose(p->mm,a);
+        return err ? jobError(p,err) : 0;
+    }
     case SYS_READLINK: {
         if (!stringOk(p,a,512)) break;
         if (!c) return jobError(p,EINVAL);
@@ -1289,7 +1305,7 @@ intptr_t syscall_dispatch(uintptr_t op, uintptr_t a, uintptr_t b, uintptr_t c) {
     // Kernel services (including Setup) have their own lifetime and may
     // run synchronously under a shell. Only account native resource calls.
     p->allocating = op==SYS_MMAP || op==SYS_CLONE || op==SYS_MSYNC || op==SYS_MUNMAP ||
-                    op==SYS_ALLOC || op==SYS_FORK || op==SYS_EXECVE ||
+                    op==SYS_DLOPEN || op==SYS_ALLOC || op==SYS_FORK || op==SYS_EXECVE ||
                     op==SYS_SPAWN || op==SYS_OPEN || op==SYS_WRITE ||
                     op==SYS_PRINT || op==SYS_PIPE || op==SYS_LIST_NAMES ||
                     op==SYS_RENAME || op==SYS_MKDIR || op==SYS_CLOSE ||
@@ -1494,7 +1510,8 @@ static void discard(UserProcess *p) {
     free(p);
 }
 
-static int prepare(UserProcess *p, char *const argv[], char *const env[]) {
+static int prepare(UserProcess *p, char *const argv[], char *const env[],
+                   const void *dynamic, size_t dynBytes) {
     p->mm=HeapTryAlloc(sizeof *p->mm);
     if (!p->mm) return -3;
     *p->mm=(AddressSpace){.refs=1};
@@ -1504,6 +1521,7 @@ static int prepare(UserProcess *p, char *const argv[], char *const env[]) {
     p->files=p->group->table;
     p->mm->root=p->root = VmmCloneKernelMappings();
     if (!p->root) return -3;
+    if (dynBytes && !LinkStartup(p->mm,p->image,p->size,dynamic,dynBytes)) return -2;
     p->block = VmmAllocate(KSTACK);
     if (!p->block) return -3;
     Params *params=VmmAllocate(ARG_SPACE+4096);
@@ -1687,6 +1705,7 @@ nomem:
 }
 
 int UserRun(void *image, size_t size, uint8_t *permissions, size_t entry, size_t stack,
+            const void *dynamic, size_t dynBytes,
             char *const argv[], OsApi *api, const char *path) {
     int valid = userEnabled && api && entry < size && permissions[entry / 4096] == 'X';
     UserProcess *p = valid ? HeapTryAlloc(sizeof *p) : NULL;
@@ -1707,7 +1726,7 @@ int UserRun(void *image, size_t size, uint8_t *permissions, size_t entry, size_t
                      !strcasecmp(resolved, "C:/usr/bin/SETUP.EXE");
     if (replacing && !UserUid() && path && FsResolvePath(path,resolved) &&
         !strcasecmp(resolved,"C:/bin/sh.exe")) p->shell=1;
-    int rc = prepare(p, argv, replacing ? caller->execEnv : NULL);
+    int rc = prepare(p, argv, replacing ? caller->execEnv : NULL, dynamic, dynBytes);
     if (rc) {
         discard(p);
         return rc;

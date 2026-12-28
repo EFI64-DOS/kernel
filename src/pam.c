@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-or-later
 // Service files can add restrictions to the mandatory account checks.
 // Parse only built-in modules. Never load user-supplied code into the kernel.
 #include "account.h"

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-or-later
 // Install as /bin/PROC.EXE on a disposable volume.
 #include <errno.h>
 #include <fcntl.h>

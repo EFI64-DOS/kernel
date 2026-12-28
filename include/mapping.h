@@ -6,7 +6,15 @@ typedef struct {
     uint64_t root;
     size_t bytes,heapSize;
     MappingFile *files;
+    struct LinkMap *modules;
+    int linking;
 } AddressSpace;
+int LinkStartup(AddressSpace *, void *image, size_t initialized, const void *table, size_t length);
+intptr_t LinkOpen(AddressSpace *, const char *, unsigned);
+intptr_t LinkSymbol(AddressSpace *, uintptr_t, const char *);
+int LinkClose(AddressSpace *, uintptr_t);
+int LinkCopy(AddressSpace *, AddressSpace *);
+void LinkRelease(AddressSpace *);
 int MapFileSync(struct Description *file);
 void MapWritten(struct Description *file,off_t offset,const void *data,size_t size);
 intptr_t MapCreate(AddressSpace *, UserFd *,const OsMap *);

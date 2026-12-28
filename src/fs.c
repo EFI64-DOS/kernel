@@ -209,7 +209,14 @@ static BOOLEAN TransferOsr(UINT64 sector, UINT32 count, UINT8 *data, BOOLEAN wri
     return TRUE;
 }
 
+static const UINT8 *bootMedia;
+static UINT32 bootSectors;
 static BOOLEAN ReadDisk(unsigned disk, UINT64 sector, UINT32 count, VOID *data) {
+    if (disk == CD_DISK && bootMedia) {
+        if (sector>=bootSectors || count>bootSectors-sector) return FALSE;
+        memcpy(data,bootMedia+sector*512,count*512);
+        return TRUE;
+    }
     if (disk == CD_DISK) {
         UINT8 block[2048];
         if (sector + count > (UINT64)IsoBlocks()*4) return FALSE;
@@ -1017,7 +1024,17 @@ static int bootPair(unsigned disk, UINT32 id, UINT32 *start, UINT32 *sectors,
 static BOOLEAN MountSystem(BOOLEAN cd, UINT32 id) {
     UINT32 start = 0, sectors = 0;
     int source = -2;
-    if (cd) {
+    if (cd && bootMedia) {
+        if (memcmp(bootMedia+446,"EFS1",4)) return FALSE;
+        memcpy(&start,bootMedia+450,4);
+        memcpy(&sectors,bootMedia+454,4);
+        if (!start || start>=bootSectors || !sectors || sectors>(bootSectors-start)/8) return FALSE;
+        sectors*=8;
+        systemEsp=0;
+        espLength=start;
+        source=-1;
+        FsSerialPrintf("Boot media: firmware snapshot (%u sectors)\n",bootSectors);
+    } else if (cd) {
         // El Torito boot record, catalog, then first EFI section entry.
         UINT8 block[2048];
         if (!IsoBlocks() || !DiskReadCdBlock(17, block) || block[0] ||
@@ -1081,10 +1098,14 @@ static BOOLEAN MountSystem(BOOLEAN cd, UINT32 id) {
     return TRUE;
 }
 
-BOOLEAN FsMount(BOOLEAN cdBoot, UINT32 volumeId) {
+BOOLEAN FsMount(BOOLEAN cdBoot, UINT32 volumeId, const void *media, UINT32 count) {
     for (unsigned i=0;i<DiskCount();i++) DiskInvalidate(i,0,UINT32_MAX);
     gReadSectors = ReadMountedSectors;
     gWriteSectors = WriteSectorsBuffered;
+    if (cdBoot && media && count && count<=65536) {
+        bootMedia=media;
+        bootSectors=count;
+    }
     if (!MountSystem(cdBoot, volumeId) && (cdBoot || volumeId)) {
         volumeCount = 0;
         return FALSE;

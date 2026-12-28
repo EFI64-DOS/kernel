@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-or-later
 /* One-shot SNTP. Replies are correlated with the request, not authenticated. */
 #include "ntp.h"
 #include "clock.h"
