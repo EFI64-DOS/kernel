@@ -39,6 +39,7 @@ BOOLEAN FsMount(BOOLEAN cdBoot, UINT32 volumeId);
 int FsSystemDisk(void); // -1 for CD, -2 when the source could not be identified
 BOOLEAN FsReadEsp(UINT32 sector, UINT32 count, VOID *buffer);
 unsigned FsFatCount(void); // Fixed disk volume count, including EFS (DOS CD offset)
+int FsRootLink(const char *full, char target[16]);
 BOOLEAN FsIsEfs(unsigned drive);
 BOOLEAN FsTmpPath(unsigned drive, const char *normalizedPath);
 unsigned FsDriveCount(void);

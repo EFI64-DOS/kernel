@@ -131,7 +131,7 @@ int NtpQuery(unsigned adapter, uint32_t local, uint32_t server, uint32_t gateway
 
 int NtpQueryHost(unsigned adapter, const char *host, uint64_t *unix_ns) {
     if (!host || !*host || !unix_ns) return -EINVAL;
-    int rc = IpDhcp(adapter);
+    int rc = IpAddress(adapter) ? 0 : IpDhcp(adapter);
     if (rc) return rc == -ETIMEDOUT ? -ENETUNREACH : rc;
     uint32_t server;
     if (IpResolve(host, &server)) return -EHOSTUNREACH;

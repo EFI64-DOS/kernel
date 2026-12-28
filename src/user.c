@@ -11,6 +11,7 @@
 #include "clock.h"
 #include <fcntl.h>
 #include "installer.h"
+#include "download.h"
 #include <strings.h>
 #include <signal.h>
 #include <stdio.h>
@@ -947,8 +948,29 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
     case SYS_READLINE:
         if (c<2 || c>4096 || !VALID(b,c,1)) break;
         return heldIO(p,op,a,b,c);
+    case SYS_TLS_EXCHANGE: {
+        if (!VALID(a,sizeof(OsTlsRequest),0)) break;
+        OsTlsRequest r=*(const OsTlsRequest *)a;
+        if (!r.port || !r.length || !r.capacity || !memchr(r.host,0,sizeof r.host))
+            return jobError(p,EINVAL);
+        if (r.length>OS_TLS_MAX_REQUEST || r.capacity>OS_TLS_MAX_RESPONSE)
+            return jobError(p,EMSGSIZE);
+        if (!VALID(r.request,r.length,0) || !VALID(r.response,r.capacity,1)) break;
+        if (InstallerActive || TlsBusy()) return jobError(p,EBUSY);
+        // User addresses belong to the caller's CR3. Only supervisor buffers
+        // may be used by the nested Ring 3 service's file callbacks.
+        unsigned char *reply=HeapTryAlloc(r.capacity);
+        if (!reply) return jobError(p,ENOMEM);
+        int n=TlsClient(r.host,r.port,(void *)r.request,r.length,reply,r.capacity);
+        if (n>0) {
+            if (!VALID(r.response,n,1)) n=-EFAULT;
+            else memcpy((void *)r.response,reply,n);
+        }
+        free(reply);
+        return n<0 ? jobError(p,-n) : n;
+    }
     case SYS_ADD_FEATURES:
-        if (UserUid() || !p->setupClient || !UserForeground() || InstallerActive || FsSystemDisk() < 0 || !FsIsEfs(2)) {
+        if (UserUid() || !p->setupClient || !UserForeground() || InstallerActive || TlsBusy() || FsSystemDisk() < 0 || !FsIsEfs(2)) {
             p->error = EPERM;
             return -1;
         }
@@ -1108,10 +1130,35 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
     case SYS_DUP2:
     case SYS_FCNTL:
         return FdCall(api, p->files, op, a, b, c);
+    case SYS_READLINK: {
+        if (!stringOk(p,a,512)) break;
+        if (!c) return jobError(p,EINVAL);
+        char full[256], target[16];
+        if ((err=FsAccess((char *)a,0,0))) return jobError(p,err);
+        if (!FsResolvePath((char *)a,full)) return jobError(p,ENOENT);
+        size_t n=FsRootLink(full,target);
+        if (!n) return jobError(p,EINVAL);
+        if (n>c) n=c;
+        if (!VALID(b,n,1)) break;
+        memcpy((void *)b,target,n);
+        return n;
+    }
     case SYS_STAT:
         if (stringOk(p, a, 512) && VALID(b, sizeof(struct stat), 1)) {
             if (api->Spawn && !DevLookup((char *)a) && !ProcPath((char *)a,NULL) &&
                 (err=FsAccess((char *)a,0,0))) return jobError(p,err);
+            if (c == 1) {
+                char full[256], target[16];
+                int n;
+                if (FsResolvePath((char *)a,full) && (n=FsRootLink(full,target))) {
+                    struct stat *st = (void *)b;
+                    memset(st,0,sizeof *st);
+                    st->st_mode = S_IFLNK | 0777;
+                    st->st_size = n;
+                    st->st_nlink = 1;
+                    return 0;
+                }
+            }
             return f->Stat((char *)a, (void *)b);
         }
         break;
@@ -1238,7 +1285,7 @@ intptr_t syscall_dispatch(uintptr_t op, uintptr_t a, uintptr_t b, uintptr_t c) {
         return p->error;
     p->error = 0;
     p->waiting = op==SYS_POLL || op==SYS_SELECT || op==SYS_FUTEX || op==SYS_SLEEP || op==SYS_WAITPID || op==SYS_READLINE ||
-                 op==SYS_READ || op==SYS_WRITE || op==SYS_SPAWN;
+                 op==SYS_READ || op==SYS_WRITE || op==SYS_SPAWN || op==SYS_TLS_EXCHANGE;
     // Kernel services (including Setup) have their own lifetime and may
     // run synchronously under a shell. Only account native resource calls.
     p->allocating = op==SYS_MMAP || op==SYS_CLONE || op==SYS_MSYNC || op==SYS_MUNMAP ||
@@ -1688,7 +1735,8 @@ int UserRun(void *image, size_t size, uint8_t *permissions, size_t entry, size_t
         caller->replacement = p;
         return 0;
     }
-    if (caller) {
+    // Restricted compiler and TLS children must not inherit caller files.
+    if (caller && api->Spawn) {
         FdCopy(p->files, caller->files);
         FdCloseAll(p->files, 1);
     } else if (FdInit(p->files)) {

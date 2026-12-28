@@ -95,6 +95,15 @@ static BOOLEAN normalizePath(const char *path, char out[256]) {
     }
     while (*path) {
         while (*path == '/' || *path == '\\') ++path;
+        if (len > 3 && len <= 10) {
+            char target[16];
+            out[len] = 0;
+            int size = FsRootLink(out,target);
+            if (size) {
+                memcpy(out+3,target,size);
+                len = 3+size;
+            }
+        }
         const char *part = path;
         while (*path && *path != '/' && *path != '\\') ++path;
         size_t n = path - part;

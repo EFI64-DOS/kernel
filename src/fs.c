@@ -240,6 +240,17 @@ BOOLEAN FsIsEfs(unsigned drive) {
     return drive >= 2 && drive < 2 + volumeCount && volumes[drive-2].efs != NULL;
 }
 
+int FsRootLink(const char *full, char target[16]) {
+    unsigned drive = full[0]-'A';
+    if (!FsIsEfs(drive) || (strcasecmp(full+2,"/lib") && strcasecmp(full+2,"/lib64") &&
+                            strcasecmp(full+2,"/include"))) return 0;
+    EfsInode n;
+    if (efs_lstat(volumes[drive-2].efs,full+2,&n) || n.mode != EFS_SYMLINK ||
+        n.size_bytes >= 16) return 0;
+    memcpy(target,n.extents,n.size_bytes+1);
+    return (int)n.size_bytes;
+}
+
 static BOOLEAN SelectVolume(unsigned drive) {
     if (drive < 2 || drive >= 2 + volumeCount) return FALSE;
     volume = &volumes[drive - 2];
@@ -2285,6 +2296,11 @@ int FsAccess(const char *path,unsigned need,unsigned options) {
         if (rc) return rc;
         char *end=strchr(part,'/');
         if (end) *end=0;
+        char target[16];
+        if (part == full+3 && FsRootLink(full,target)) {
+            if (!EfsEntry("/usr",&entry)) return ENOENT;
+            if ((rc=allowed(&entry,1))) return rc;
+        }
         int found=EfsEntry(full+2,&entry);
         if (!end) {
             if ((options&ACCESS_PARENT) || (!found && (options&ACCESS_CREATE))) {
