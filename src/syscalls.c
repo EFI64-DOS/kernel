@@ -33,8 +33,18 @@ static uint8_t *gHeapStart = 0;
 static uint8_t *gHeapEnd   = 0;
 static uint8_t *gHeapCurr  = 0;
 static BOOLEAN gStdinNonBlock = FALSE;
-static char driveDirs[26][256] = {[2] = "/"};
-static int currentDrive = 2;
+#include "thread.h"
+#include "tty.h"
+
+typedef struct { char dirs[26][256]; int drive; } WorkingDirs;
+static WorkingDirs working[MAX_THREADS] = {{.dirs={[2]="/"},.drive=2}};
+#define driveDirs (working[ThreadCurrentId()].dirs)
+#define currentDrive (working[ThreadCurrentId()].drive)
+
+void FsThreadInit(int dest,int source) {
+    if (source >= 0) working[dest] = working[source];
+    else working[dest] = (WorkingDirs){.dirs={[2]="/"},.drive=2};
+}
 #define gCwd driveDirs[currentDrive]
 
 #define PROT_NONE  0x0

@@ -5,6 +5,8 @@
 #include <stddef.h>
 
 typedef void (*ThreadEntryFn)(void *arg);
+#define MAX_THREADS 64
+int ThreadCreateTerminal(ThreadEntryFn entry, unsigned tty);
 int  ThreadCurrentId(void);
 
 void ThreadInit(void);

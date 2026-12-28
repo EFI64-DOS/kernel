@@ -1,4 +1,6 @@
 #include "user.h"
+#include "tty.h"
+#include "thread.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -126,7 +128,16 @@ void X64ExceptionDispatch(uint64_t vector, uint64_t *frame)
 {
     if (vector == 32) {
         KbdTimerInterrupt();
-        if ((frame[2] & 3) == 3) UserTimer(frame);
+        TtyTick();
+        // Preempt only user frames. The exception stub saved all GPRs,
+        // FP state and the IRET frame on this thread's private stack.
+        if ((frame[2] & 3) == 3) {
+            static unsigned quantum;
+            __asm__ volatile("sti" ::: "memory");
+            if (++quantum >= 3) { quantum = 0; ThreadYield(); }
+            UserTimer(frame);
+            __asm__ volatile("cli" ::: "memory");
+        }
         return;
     }
     uint64_t rip = frame[1]; // normalized vector, error code, RIP, CS, RFLAGS

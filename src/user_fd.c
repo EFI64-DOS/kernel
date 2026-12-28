@@ -67,6 +67,11 @@ static int drop(UserFd *slot) {
     return rc;
 }
 
+int FdIsConsole(UserFd *table,int fd) {
+    return fd>=0 && fd<OS_FD_LIMIT && table[fd].file &&
+        !table[fd].file->pipe && (unsigned)table[fd].file->handle<3;
+}
+
 int FdInit(UserFd *table) {
     for (int i = 0; i < 3; ++i)
         if (install(table + i, i, i ? O_WRONLY : O_RDONLY, NULL, NULL))
@@ -156,6 +161,9 @@ intptr_t FdCall(const OsApi *api, UserFd *table, uintptr_t op, uintptr_t a, uint
         int fd = vacant(table, 0);
         if (fd < 0)
             return -1;
+        // Noninteractive hush redirects background stdin to /dev/null.
+        if (!strcmp((const char *)a, "/dev/null"))
+            return install(table + fd, -2, b, NULL, NULL) ? fail(ENOMEM) : fd;
         int h = api->Files->Open((char *)a, b, 0666);
         if (h < 0)
             return -1;
@@ -229,6 +237,7 @@ intptr_t FdCall(const OsApi *api, UserFd *table, uintptr_t op, uintptr_t a, uint
             return 0;
         if (d->pipe)
             return pipeIO(d, (void *)b, c, writing);
+        if (h == -2) return writing ? c : 0;
         if (writing && h < 3) {
             char text[128];
             for (size_t pos = 0; pos < c;) {
@@ -252,18 +261,19 @@ intptr_t FdCall(const OsApi *api, UserFd *table, uintptr_t op, uintptr_t a, uint
         }
         if (h == 0) {
             CHAR8 ch;
+            if (op!=SYS_READLINE && UserConsoleRead()) return fail(EINTR);
             if (d->flags & O_NONBLOCK) {
-                if (UserInterrupted()) return fail(EINTR);
                 if (!KbdTryGetChar(&ch))
                     return fail(EAGAIN);
             } else if (op == SYS_READLINE) {
                 size_t len = ConsoleReadLine((char *)b,c);
+                if (len == SIZE_MAX-1) return fail(EINTR);
                 if (len == SIZE_MAX) return 0;
                 ((char *)b)[len] = '\n';
                 return len+1;
             } else {
                 for (;;) {
-                    if (UserInterrupted()) return fail(EINTR);
+                    if (UserConsoleRead()) return fail(EINTR);
                     if (KbdTryGetChar(&ch)) break;
                     ThreadYield();
                 }

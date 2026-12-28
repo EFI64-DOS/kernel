@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define MAX_THREADS 64
+#include "tty.h"
 
 typedef enum {
     THREAD_UNUSED = 0,
@@ -15,6 +15,7 @@ typedef enum {
 
 typedef struct {
     ThreadSpace space;
+    unsigned tty;
     ThreadState state;
     uint64_t   *rsp;
     uint8_t    *stackBase;
@@ -100,10 +101,21 @@ static int CreateThread(ThreadEntryFn entry, void *arg, size_t stackSize, void (
     __asm__ volatile("fxsave64 (%0)"::"r"(sp):"memory");
 
     gThreads[slot].space = (ThreadSpace){VmmKernelRoot(), (uintptr_t)(stack+stackSize)&~15ull, NULL};
+    gThreads[slot].tty = TtyCurrent();
+    FsThreadInit(slot,gCurrentThread);
     gThreads[slot].stackBase = stack;
     gThreads[slot].rsp       = sp;
     gThreads[slot].callback  = callback;
     gThreads[slot].state     = callback ? THREAD_PARKED : THREAD_READY;
+    return slot;
+}
+
+int ThreadCreateTerminal(ThreadEntryFn entry, unsigned tty) {
+    int slot = CreateThread(entry,(void *)(uintptr_t)tty,512*1024,NULL);
+    if (slot >= 0) {
+        gThreads[slot].tty = tty;
+        FsThreadInit(slot,-1);
+    }
     return slot;
 }
 
@@ -146,6 +158,7 @@ ThreadSpace ThreadBind(ThreadSpace space) {
 }
 
 void ThreadYield(void) {
+    if (gThreads[gCurrentThread].state != THREAD_UNUSED) TtyService();
     int prev = gCurrentThread;
     int next = -1;
 
@@ -166,6 +179,7 @@ void ThreadYield(void) {
     uint64_t flags;
     __asm__ volatile("pushfq; popq %0; cli":"=r"(flags)::"memory");
     gCurrentThread = next;
+    TtyBind(gThreads[next].tty);
     UserActivate(gThreads[next].space);
     if (flags & 512) __asm__ volatile("sti":::"memory");
 

@@ -8,7 +8,10 @@
 #include "user_fd.h"
 #include "heap.h"
 #include "thread.h"
-#include <sys/wait.h>
+#include "tty.h"
+#include <limits.h>
+// Match the Newlib wait ABI without including the emu2 wait stub.
+enum { OS_WNOHANG=1, OS_WUNTRACED=2 };
 #include "edos.h"
 #include "keyboard.h"
 #include "font.h"
@@ -30,10 +33,13 @@
 
 // PID 1 represents the shell. A zombie retains only its slot.
 typedef struct {
-    int pid, parent, exited, status, ttySignal;
+    int pid, parent, exited, status;
+    int tty, pgid, leader, stopped, reportStop;
+    uint32_t signals;
 } ProcessSlot;
 static ProcessSlot processes[64];
 static int lastPid = 1;
+static int foregroundGroup[TTY_COUNT];
 
 struct UserProcess {
     uintptr_t continuation; // UserEnter / UserLeave
@@ -116,8 +122,114 @@ typedef struct {
 
 static int forkProcess(UserProcess *p);
 
+static ProcessSlot *findPid(int pid) {
+    for (unsigned i=0; i<sizeof processes/sizeof *processes; i++)
+        if (pid>0 && processes[i].pid==pid && !processes[i].exited) return processes+i;
+    return NULL;
+}
+
+static int groupExists(int tty,int pgid) {
+    for (unsigned i=0; i<sizeof processes/sizeof *processes; i++) {
+        ProcessSlot *q = processes+i;
+        if (q->pid && !q->exited && q->tty==tty && q->pgid==pgid) return 1;
+    }
+    return 0;
+}
+
+static int jobError(UserProcess *p,int error) {
+    p->error=error;
+    return -1;
+}
+
+static void stopSlot(ProcessSlot *slot,int sig) {
+    if (slot->stopped) return;
+    slot->stopped=sig;
+    slot->reportStop=1;
+}
+
+static void queueSignal(ProcessSlot *q,int sig) {
+    if (!sig) return;
+    if (sig==SIGSTOP) {
+        stopSlot(q,sig);
+        return;
+    }
+    if (sig==SIGCONT || sig==SIGKILL) {
+        int wasStopped=q->stopped;
+        q->stopped=q->reportStop=0;
+        q->signals &= ~((1u<<SIGTSTP)|(1u<<SIGTTIN)|(1u<<SIGTTOU));
+        if (sig==SIGCONT && !wasStopped) return;
+    }
+    q->signals |= 1u<<sig;
+}
+
+// A virtual terminal is a session boundary. Never send a signal to a
+// different session, a free slot or a process which is already a zombie.
+static int sendSignal(UserProcess *p,int pid,int sig) {
+    ProcessSlot *self=p->slot;
+    if (sig<0 || sig>=NSIG || pid==INT_MIN) return jobError(p,EINVAL);
+    int sent=0;
+    for (unsigned i=0;i<sizeof processes/sizeof *processes;i++) {
+        ProcessSlot *q=processes+i;
+        if (!q->pid || q->exited || q->tty!=self->tty) continue;
+        if (pid>0 ? pid!=q->pid : pid==-1 ? q==self :
+            q->pgid!=(pid ? -pid : self->pgid)) continue;
+        if (q->leader && q!=self && sig) continue;
+        queueSignal(q,sig);
+        sent=1;
+    }
+    return sent ? 0 : jobError(p,ESRCH);
+}
+
+static int groupCall(UserProcess *p,unsigned op,int id,int group) {
+    ProcessSlot *self=p->slot;
+    if (op==SYS_KILL) return sendSignal(p,id,group);
+    if (op==SYS_GETPGID || op==SYS_SETPGID) {
+        ProcessSlot *q=id ? findPid(id) : self;
+        if (!q || self->tty!=q->tty) return jobError(p,ESRCH);
+        if (op==SYS_GETPGID) return q->pgid;
+        if (q!=self && q->parent!=self->pid) return jobError(p,ESRCH);
+        if (group<0) return jobError(p,EINVAL);
+        if (!group) group=q->pid;
+        if (q->leader && group!=q->pid) return jobError(p,EPERM);
+        if (group!=q->pid && !groupExists(q->tty,group)) return jobError(p,EPERM);
+        q->pgid=group;
+        return 0;
+    }
+    if (!FdIsConsole(p->files,id)) return jobError(p,ENOTTY);
+    if (op==SYS_TCGETPGRP) return foregroundGroup[self->tty];
+    if (!self->leader && self->pgid!=foregroundGroup[self->tty] && group!=self->pgid)
+        return jobError(p,EPERM);
+    if (group<=0 || !groupExists(self->tty,group)) return jobError(p,ESRCH);
+    foregroundGroup[self->tty]=group;
+    return 0;
+}
+
+int UserForeground(void) {
+    if (!activeUser) return 1;
+    ProcessSlot *slot=activeUser->slot;
+    return slot->pgid==foregroundGroup[slot->tty];
+}
+
+static void resumePoint(UserProcess *p) {
+    ProcessSlot *q=p->slot;
+    while (q->stopped) ThreadYield();
+    if (q->signals & (1u<<SIGKILL)) {
+        p->fault=SIGKILL;
+        UserLeave(128+SIGKILL);
+    }
+}
+
+int UserConsoleRead(void) {
+    UserProcess *p=activeUser;
+    if (!p) return 0;
+    if (!UserForeground()) {
+        sendSignal(p,-p->slot->pgid,SIGTTIN);
+    }
+    return UserInterrupted();
+}
+
 static int waitChild(UserProcess *p, int pid, int *status, int options) {
-    if ((options & ~WNOHANG) || !pid || pid < -1) {
+    if ((options & ~(OS_WNOHANG|OS_WUNTRACED)) || pid==INT_MIN) {
         p->error = EINVAL;
         return -1;
     }
@@ -126,9 +238,16 @@ static int waitChild(UserProcess *p, int pid, int *status, int options) {
         for (unsigned i = 0; i < sizeof processes / sizeof *processes; ++i) {
             ProcessSlot *child = &processes[i];
             if (!child->pid || child->parent != p->slot->pid ||
-                (pid != -1 && child->pid != pid)) continue;
+                (pid>0 && child->pid!=pid) ||
+                (!pid && child->pgid!=p->slot->pgid) ||
+                (pid < -1 && child->pgid!=-pid)) continue;
             found = 1;
-            if (!child->exited) continue;
+            if (!child->exited) {
+                if (!(options&OS_WUNTRACED) || !child->reportStop) continue;
+                child->reportStop=0;
+                if (status) *status=(child->stopped<<8)|0x7f;
+                return child->pid;
+            }
             if (status) memcpy(status, &child->status, sizeof *status);
             int result = child->pid;
             *child = (ProcessSlot){0};
@@ -138,7 +257,8 @@ static int waitChild(UserProcess *p, int pid, int *status, int options) {
             p->error = ECHILD;
             return -1;
         }
-        if (options & WNOHANG) return 0;
+        if (options & OS_WNOHANG) return 0;
+        if (UserInterrupted()) return jobError(p,EINTR);
         ThreadYield();
     }
 }
@@ -159,6 +279,7 @@ static int checkVector(UserProcess *p, uintptr_t v) {
 // Neither a matching argv[0], nor a fork or exec inherits it.
 static char *const shellArgs[] = {"C:/bin/sh.exe", NULL};
 int UserStartShell(void) {
+    TtyEnable();
     return ExecPeProgram(shellArgs[0],shellArgs);
 }
 
@@ -201,7 +322,7 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
         if (c<2 || c>4096 || !VALID(b,c,1)) break;
         return FdCall(api,p->files,op,a,b,c);
     case SYS_ADD_FEATURES:
-        if (!p->setupClient || InstallerActive || FsSystemDisk() < 0 || !FsIsEfs(2)) {
+        if (!p->setupClient || !UserForeground() || InstallerActive || FsSystemDisk() < 0 || !FsIsEfs(2)) {
             p->error = EPERM;
             return -1;
         }
@@ -222,8 +343,6 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
         if (c==256 && VALID(b,c,1)) return getcwd((char *)b,c) ? 0 : -1;
         break;
     case SYS_CHDIR:
-        // The legacy DOS filesystem has one working directory per drive.
-        if (!p->shell) { p->error=EPERM; return -1; }
         if (stringOk(p,a,256)) return chdir((const char *)a);
         break;
     case SYS_EXIT:
@@ -314,6 +433,9 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
         if (stringOk(p, a, 512) && VALID(b, sizeof(struct stat), 1))
             return f->Stat((char *)a, (void *)b);
         break;
+    case SYS_GETPGID: case SYS_SETPGID:
+    case SYS_TCGETPGRP: case SYS_TCSETPGRP: case SYS_KILL:
+        return groupCall(p,op,(int)a,(int)b);
     case SYS_TTY_RAW:
         p->raw = !!a;
         return 0;
@@ -327,22 +449,12 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
         return sig;
     }
     case SYS_SIGNAL_EXIT:
-        if (a != SIGINT && a != SIGQUIT && a != SIGTSTP) break;
-        if (a == SIGTSTP) {
-            // There is no background job table. Pause the foreground task
-            // in place until the user resumes or interrupts it.
-            api->Print("^Z  Paused. Ctrl-Q resumes.\n");
-            CHAR8 ch;
-            for (;;) {
-                if (KbdTryGetChar(&ch)) {
-                    if (ch == 17) return 0;
-                    if (ch == 3 || ch == 28) {
-                        p->pending = ch == 3 ? SIGINT : SIGQUIT;
-                        return 1;
-                    }
-                }
-                ThreadYield();
-            }
+        if (!a || a>=NSIG) break;
+        if (a==SIGCHLD || a==SIGCONT) return 0;
+        if (a==SIGTSTP || a==SIGTTIN || a==SIGTTOU || a==SIGSTOP) {
+            stopSlot(p->slot,(int)a);
+            resumePoint(p);
+            return UserInterrupted()!=0;
         }
         p->fault = (int)a;
         UserLeave(128 + (int)a);
@@ -416,6 +528,7 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
 
 intptr_t syscall_dispatch(uintptr_t op, uintptr_t a, uintptr_t b, uintptr_t c) {
     UserProcess *p = activeUser;
+    resumePoint(p);
     if (op == SYS_ERROR)
         return p->error;
     p->error = 0;
@@ -432,22 +545,27 @@ int UserIsShell(void) { return activeUser && activeUser->shell; }
 // application instead resumes through its Ring 3 trampoline after IRET.
 int UserInterrupted(void) {
     UserProcess *p = activeUser;
-    if (!p || !p->signalEntry || p->raw) return 0;
+    if (!p) return 0;
+    resumePoint(p);
     if (p->pending) return p->pending;
-    if (p->slot->ttySignal) {
-        p->pending = p->slot->ttySignal;
-        p->slot->ttySignal = 0;
-    } else {
-        p->pending = KbdTakeSignal();
-        // Hush runs foreground pipeline stages as sibling processes.
-        // Wake blocked siblings too, without signalling the waiting shell.
-        if (p->pending && p->pending != SIGTSTP && !p->shell && p->slot->parent != 1) {
-            for (unsigned i=0; i<sizeof processes/sizeof *processes; i++) {
-                ProcessSlot *q = &processes[i];
-                if (q != p->slot && q->parent == p->slot->parent && !q->exited)
-                    q->ttySignal = p->pending;
+    if (!p->raw && UserForeground()) {
+        int sig=KbdTakeSignal();
+        if (sig) sendSignal(p,-p->slot->pgid,sig);
+    }
+    if (p->slot->signals) {
+        int sig=__builtin_ctz(p->slot->signals);
+        p->slot->signals &= ~(1u<<sig);
+        if (!p->signalEntry) {
+            if (sig==SIGCONT || sig==SIGCHLD) return 0;
+            if (sig==SIGTSTP || sig==SIGTTIN || sig==SIGTTOU) {
+                stopSlot(p->slot,sig);
+                resumePoint(p);
+                return 0;
             }
+            p->fault=sig;
+            UserLeave(128+sig);
         }
+        p->pending=sig;
     }
     return p->pending;
 }
@@ -456,10 +574,6 @@ void UserTimer(uint64_t *frame) {
     UserProcess *p = activeUser;
     if (!p || p->pending || !UserInterrupted()) return;
     uintptr_t sp = frame[4] - sizeof(uint64_t);
-    if (p->shell && p->pending != SIGINT) {
-        p->pending = 0;
-        return;
-    }
     if (!VmmUserRange(p->root,sp,sizeof(uint64_t),1)) {
         UserFault(14, 6, frame[1], sp);
         return;
@@ -545,7 +659,9 @@ static ProcessSlot *newSlot(int parent) {
             while (j < sizeof processes / sizeof *processes && processes[j].pid != lastPid) ++j;
             if (j == sizeof processes / sizeof *processes) break;
         }
-        processes[i] = (ProcessSlot){.pid = lastPid, .parent = parent};
+        ProcessSlot *owner=findPid(parent);
+        processes[i] = (ProcessSlot){.pid=lastPid,.parent=parent,.tty=TtyCurrent(),
+            .pgid=owner ? owner->pgid : lastPid};
         return &processes[i];
     }
     return NULL;
@@ -603,10 +719,17 @@ static int run(UserProcess *p) {
         }
         slot->status = p->fault ? p->fault : (rc & 255) << 8;
         discard(p);
-        // The shell reaps orphans automatically. Retain live children until
+        // PID 1 reaps orphans automatically. Retain live children until
         // their own exit, and release already completed children immediately.
         for (unsigned i = 0; i < sizeof processes / sizeof *processes; ++i) {
             ProcessSlot *child = processes+i;
+            // A new shell can reuse this terminal. Hang up the previous
+            // session, including suspended pipelines and orphaned jobs.
+            if (slot->leader && child != slot && child->pid && !child->exited &&
+                child->tty == slot->tty) {
+                queueSignal(child,SIGHUP);
+                queueSignal(child,SIGCONT);
+            }
             if (child->parent != slot->pid) continue;
             if (child->exited) *child = (ProcessSlot){0};
             else child->parent = 1;
@@ -703,12 +826,17 @@ int UserRun(void *image, size_t size, uint8_t *permissions, size_t entry, size_t
         return -3;
     }
     p->slot = slot;
+    slot->leader=p->shell;
+    int tty=slot->tty;
+    int previous=foregroundGroup[tty];
+    if (!caller) foregroundGroup[tty]=slot->pgid;
     KbdStream stream = {0};
     // Only synchronous foreground launches can safely nest the global
     // keyboard queue. A forked thread can outlive the foreground caller.
-    int foreground = ThreadCurrentId() == 0;
+    int foreground = !caller || UserForeground();
     KbdStream *parent = foreground ? KbdSwitchStream(&stream) : NULL;
     rc = run(p);
+    if (!caller) foregroundGroup[tty]=previous;
     *slot = (ProcessSlot){0}; // synchronous shell/Spawn caller
     if (foreground) {
         ConsoleResetAnsi();

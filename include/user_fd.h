@@ -7,6 +7,7 @@ typedef struct {
     int flags;
 } UserFd;
 
+int FdIsConsole(UserFd *table,int fd);
 int FdInit(UserFd *table);
 void FdCopy(UserFd *to, const UserFd *from);
 void FdCloseAll(UserFd *table, int execOnly);

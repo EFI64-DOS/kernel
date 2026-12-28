@@ -3,6 +3,8 @@
 #include "bootinfo.h"
 #include "font.h"
 #include "os_api.h"
+#include "tty.h"
+#include "vmm.h"
 
 #define FONT_W 8
 #define FONT_H 16
@@ -14,7 +16,9 @@ static UINT32 gFbHeight = 0;
 static OsFramebuffer nativeScreen;
 
 OsFramebuffer ConsoleFramebuffer(void) {
-    return nativeScreen;
+    OsFramebuffer result = nativeScreen;
+    if (result.pixels) result.pixels = gFbBase;
+    return result;
 }
 static UINT32 gDosTextCols = 80;
 static UINT32 gDosTextRows = 25;
@@ -190,6 +194,46 @@ static struct {
     UINT8 fg, bg;
     BOOLEAN privateMode, bright, reverse, wrap, visible;
 } ansi;
+
+// User video mappings stay attached to a terminal's page-aligned buffer.
+// Only the selected terminal is scanned out to the hardware framebuffer.
+typedef struct {
+    UINT32 *pixels;
+    UINT32 x, y, fg, bg;
+    __typeof__(ansi) parser;
+} VirtualScreen;
+static VirtualScreen screens[TTY_COUNT];
+
+int ConsoleAllocate(unsigned tty) {
+    if (!nativeScreen.pixels) return 0;
+    VirtualScreen *s = screens + tty;
+    if (s->pixels) return 1;
+    size_t length = (size_t)gFbStride * gFbHeight * sizeof(UINT32);
+    s->pixels = VmmAllocate(length);
+    if (!s->pixels) return 0;
+    s->fg = 0xaaaaaa;
+    s->parser.fg = 7;
+    if (!tty) memcpy(s->pixels,gFbBase,length);
+    return 1;
+}
+
+void ConsoleBind(unsigned tty) {
+    VirtualScreen *old = screens + TtyCurrent();
+    old->x = gCursorX; old->y = gCursorY;
+    old->fg = gFgColor; old->bg = gBgColor;
+    old->parser = ansi;
+    VirtualScreen *next = screens + tty;
+    gFbBase = next->pixels;
+    gCursorX = next->x; gCursorY = next->y;
+    gFgColor = next->fg; gBgColor = next->bg;
+    ansi = next->parser;
+}
+
+void ConsolePresent(unsigned tty) {
+    UINT32 *src = screens[tty].pixels, *dst = nativeScreen.pixels;
+    size_t count = (size_t)gFbStride*gFbHeight;
+    __asm__ volatile("rep movsl" : "+S"(src), "+D"(dst), "+c"(count) : : "memory");
+}
 
 // Invert just the bottom two scanlines, so moving the cursor preserves text.
 static void ToggleCursor(void) {

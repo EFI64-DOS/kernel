@@ -64,7 +64,7 @@ The separately licensed data in `include/console_glyphs.h` is an ASCII bitmap su
    checks the complete user range, direction, bounded strings and descriptor
    ownership. SYSRETQ uses sanitized flags and checks both return addresses.
 3. **Lifetime.** Shell launches and synchronous Spawn borrow the caller's
-   cooperative thread. Fork creates a new thread and private memory copy.
+   thread. Fork creates a new thread and private memory copy.
    Exec prepares the replacement while the calling address space is active
    and releases the old image after returning to the supervisor stack.
    [thread.c](src/thread.c) binds a private CR3 and RSP0 for each invocation,
@@ -81,8 +81,14 @@ This first implementation requires one CPU, four-level paging, an
 identity-mapped boot heap and SYSCALL support. Stack guards are unmapped.
 Data and stacks use NX when available. PE images need page-aligned sections,
 no writable code and DIR64 relocations if rebased. Native apps still share
-the filesystem, console and page-aligned framebuffer. Scheduling is
-cooperative and there are no quotas or protection from CPU starvation.
+the filesystem. Timer interrupts time-slice Ring 3 execution. Kernel code
+still yields cooperatively. There are no CPU quotas.
+
+[Virtual terminals](src/tty.c) start on demand with Ctrl-Alt-F1 through
+Ctrl-Alt-F12. Each owns a framebuffer, keyboard state and foreground
+process group. Threads inherit a terminal and a copy of the working
+directory. A terminal switch changes the display and keyboard focus while
+the scheduler continues to run jobs on other terminals.
 The emulator, Java runtime and installer remain kernel components.
 
 ## Process regression program

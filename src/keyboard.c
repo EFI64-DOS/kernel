@@ -1,4 +1,5 @@
 #include "user.h"
+#include "tty.h"
 #include <string.h>
 #include "ip_stack.h"
 #include <keyboard.h>
@@ -43,7 +44,8 @@ static const UINT8 specialKeys[256] = {
     [0xd2] = KBD_INSERT, [0xd3] = KBD_DELETE
 };
 
-static KbdStream *activeStream;
+static KbdStream *streams[TTY_COUNT];
+#define activeStream streams[TtyVisible()]
 static BOOLEAN held[256];
 static UINT8 pauseIndex;
 
@@ -62,9 +64,15 @@ static void KeyTransition(UINT8 key, BOOLEAN down) {
     stream->tail = next;
 }
 
-static CHAR8 gKeyQueue[256];
-static UINT8 gKeyHead = 0;
-static UINT8 gKeyTail = 0;
+static struct {
+    CHAR8 chars[256];
+    UINT8 head, tail;
+    char lines[8][512];
+    unsigned used;
+} inputs[TTY_COUNT];
+#define gKeyQueue inputs[TtyVisible()].chars
+#define gKeyHead inputs[TtyVisible()].head
+#define gKeyTail inputs[TtyVisible()].tail
 
 static void KbdQueuePush(CHAR8 c) {
     UINT8 next = gKeyTail + 1;
@@ -115,6 +123,9 @@ static CHAR8 KbdTranslateScanCode(UINT8 ScanCode) {
     if (!key && !mExtended) key = mScanCodeSet1[code];
     BOOLEAN down = !(ScanCode & 0x80);
     if (key == KBD_CAPS_LOCK && down && !held[key]) mCapsLock = !mCapsLock;
+    if (down && key >= KBD_F1 && key <= KBD_F12 &&
+        (held[KBD_LCTRL] || held[KBD_RCTRL]) && (held[KBD_LALT] || held[KBD_RALT]) &&
+        TtyRequest(key-KBD_F1)) return 0;
     KeyTransition(key, down);
 
     if (mExtended) {
@@ -311,15 +322,16 @@ static UINT64 BeginRead(void) {
 // gets its own queue and the suspended caller is reconciled on return.
 KbdStream *KbdSwitchStream(KbdStream *next) {
     UINT64 flags = BeginRead();
-    KbdStream *previous = activeStream;
-    if (previous && previous->polled) gKeyHead = gKeyTail;
+    KbdStream *previous = streams[TtyCurrent()];
+    if (previous && previous->polled) inputs[TtyCurrent()].head = inputs[TtyCurrent()].tail;
     if (next && next->polled) next->overflow = TRUE;
-    activeStream = next;
+    streams[TtyCurrent()] = next;
     InputUnlock(flags);
     return previous;
 }
 
 int KbdPollEvent(KbdEvent *event) {
+    if (TtyCurrent()!=TtyVisible() || !UserForeground()) return 0;
     UINT64 flags = BeginRead();
     KbdStream *stream = activeStream;
     int ready = 0;
@@ -390,7 +402,7 @@ VOID KbdReset(VOID) {
 }
 
 BOOLEAN KbdTryGetChar(CHAR8 *OutChar) {
-    if (!OutChar) return FALSE;
+    if (!OutChar || TtyCurrent()!=TtyVisible()) return FALSE;
     UINT64 flags = BeginRead();
     BOOLEAN available = KbdQueuePop(OutChar);
     InputUnlock(flags);
@@ -398,6 +410,7 @@ BOOLEAN KbdTryGetChar(CHAR8 *OutChar) {
 }
 
 int KbdTakeSignal(void) {
+    if (TtyCurrent()!=TtyVisible()) return 0;
     UINT64 flags = InputLock();
     int sig = 0;
     for (UINT8 i = gKeyHead; i != gKeyTail; ++i) {
@@ -422,8 +435,8 @@ CHAR8 KbdGetChar(VOID) {
 
 // The shell uses cooked input. Raw readers still receive the original ANSI
 // sequences and control bytes. Keep history only for the initial shell.
-static char history[8][512];
-static unsigned historyCount;
+#define history inputs[TtyCurrent()].lines
+#define historyCount inputs[TtyCurrent()].used
 
 static void moveLeft(size_t n) {
     while (n--) ConsoleWrite("\033[D",3);
@@ -435,8 +448,10 @@ size_t ConsoleReadLine(char *buf, size_t maxLen) {
     unsigned back=0;
     while (1) {
         CHAR8 c;
-        while (!KbdTryGetChar(&c)) {
-            IpPoll();
+        while (1) {
+            if (!UserIsShell() && UserConsoleRead()) return SIZE_MAX-1;
+            if (TtyCurrent()==TtyVisible() && KbdTryGetChar(&c)) break;
+            if (TtyCurrent()==TtyVisible()) IpPoll();
             ThreadYield();
         }
         if (c==27) {
