@@ -19,6 +19,7 @@
 #include "jit.h"
 #include "fs.h"
 #include "installer.h"
+#include "ip_stack.h"
 #include "keyboard.h"
 #include "os_api.h"
 #include "thread.h"
@@ -601,6 +602,7 @@ _READ_WRITE_RETURN_TYPE read(int file, void *buf, size_t len) {
 
     if (file == 0) {
         if (gInEmu2 || InstallerActive) {
+            if (InstallerActive) IpPoll();
             size_t count = 0;
             CHAR8 c = 0;
             while (count < len && KbdTryGetChar(&c)) {

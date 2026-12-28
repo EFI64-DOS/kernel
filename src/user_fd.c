@@ -185,6 +185,15 @@ intptr_t FdCall(const OsApi *api, UserFd *table, uintptr_t op, uintptr_t a, uint
     }
     case SYS_FCNTL:
         switch (b) {
+        case F_DUPFD:
+        case F_DUPFD_CLOEXEC: {
+            if (c >= OS_FD_LIMIT) return fail(EINVAL);
+            int dst = vacant(table, (int)c);
+            if (dst < 0) return -1;
+            d->refs++;
+            table[dst] = (UserFd){d, b == F_DUPFD_CLOEXEC ? FD_CLOEXEC : 0};
+            return dst;
+        }
         case F_GETFD:
             return table[a].flags;
         case F_SETFD:
@@ -208,6 +217,7 @@ intptr_t FdCall(const OsApi *api, UserFd *table, uintptr_t op, uintptr_t a, uint
         return h < 3 ? fail(ESPIPE) : d->backend->Seek(h, (off_t)b, c);
     case SYS_SYNC:
         return h < 3 ? fail(EINVAL) : d->backend->Sync(h);
+    case SYS_READLINE:
     case SYS_WRITE:
     case SYS_READ: {
         int writing = op == SYS_WRITE;
@@ -243,6 +253,10 @@ intptr_t FdCall(const OsApi *api, UserFd *table, uintptr_t op, uintptr_t a, uint
             if (d->flags & O_NONBLOCK) {
                 if (!KbdTryGetChar(&ch))
                     return fail(EAGAIN);
+            } else if (op == SYS_READLINE) {
+                size_t len = ConsoleReadLine((char *)b,c);
+                ((char *)b)[len] = '\n';
+                return len+1;
             } else
                 ch = api->GetChar();
             *(char *)b = ch == '\r' ? '\n' : ch;

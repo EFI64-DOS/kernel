@@ -1,10 +1,14 @@
 # EFI64-DOS Native kernel
 
-The x86-64 kernel provides the [shell](src/kmain.c), [EDOS loader](src/edos.c), [PE compatibility loader](src/exec.c), storage, keyboard and console. The serial driver and boot handoff definitions live in the [shared repository](https://github.com/EFI64-DOS/shared).
+The x86-64 kernel provides [startup and shell services](src/kmain.c), [EDOS loader](src/edos.c), [PE compatibility loader](src/exec.c), storage, keyboard and console. The serial driver and boot handoff definitions live in the [shared repository](https://github.com/EFI64-DOS/shared).
 
 The kernel mounts FAT and [EFS](https://github.com/EFI64-DOS/efs) volumes on DOS drive letters. It probes raw disks, MBR partitions and GPT entries. EFS uses 4096-byte blocks and the existing 512-byte disk callbacks. Rebuild `bootdisk` or `bootiso` after changing `KERNEL.EXE`. See the [shell examples](https://github.com/EFI64-DOS/system#boot-volumes-and-file-commands).
 
-The boot EFS is mounted first as `C:`. On GPT disks the kernel checks the GPT header and entry CRCs, falls back to the backup copy and matches the boot volume ID to an EFS partition with type GUID `31534645-64ed-4f53-9a18-693850ed82b6`. The preceding ESP supplies installer boot files. The built-in [installer](https://github.com/EFI64-DOS/installer) uses the PDCursesMod port and kernel disk drivers. Select the install menu option or run `install`. On an installed EFS disk, run `setup` to add optional programs without partitioning. See the [partitioning and installation guide](https://github.com/EFI64-DOS/system#install-efi64-dos) before changing a disk.
+The boot EFS is mounted first as `C:`. On GPT disks the kernel checks the GPT header and entry CRCs, falls back to the backup copy and matches the boot volume ID to an EFS partition with type GUID `31534645-64ed-4f53-9a18-693850ed82b6`. The preceding ESP supplies installer boot files. The built-in [installer](https://github.com/EFI64-DOS/installer) uses the PDCursesMod port and kernel disk drivers. Select the install option on the source medium. On an installed EFS disk, `setup` launches `/usr/bin/SETUP.EXE` through PATH to add optional programs without partitioning. See the [partitioning and installation guide](https://github.com/EFI64-DOS/system#install-efi64-dos) before changing a disk.
+
+## Default shell
+
+Boot requires `C:/bin/sh.exe`. The kernel reports a missing shell on the console and serial port and halts. After processing AUTOEXEC.BAT and menu commands it starts BusyBox hush in Ring 3. Only that initial process gets access to kernel console commands and changes to the shared drive working directory. The capability is dropped across fork and exec.
 
 ## Ethernet and time
 
@@ -91,9 +95,9 @@ root after building `bootdisk`.
 d=cmake-build-debug
 "$d/tinycc/edos-tcc" kernel/tests/process.c -o "$d/PROC.EXE"
 python3 qemu/make_boot_disk.py "$d/legacy/fatboot.bin" "$d/BOOTX64.EFI" "$d/KERNEL.EXE" \
-  boot/blcfg.plist "$d/process.img" --efsctl "$d/legacy/efsctl" --app "$d/PROC.EXE"
+  boot/blcfg.plist "$d/process.img" --shell "$d/sh.exe" --setup "$d/SETUP.EXE" --efsctl "$d/legacy/efsctl" --app "$d/PROC.EXE"
 qemu-system-x86_64 -m 512 -nic none -drive file="$d/process.img",format=raw,if=ide,snapshot=on
 ```
 
-Choose the DOS prompt and run `proc`. Expect `PROCESS TEST PASS` and exit code
+Choose the DOS prompt and run `proc $$` to verify that the parent PID matches BusyBox. Expect `PROCESS TEST PASS` and exit code
 zero. The program re-executes itself and needs the exact filename above.

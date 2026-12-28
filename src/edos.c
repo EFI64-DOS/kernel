@@ -6,7 +6,7 @@
 #include "os_api.h"
 #include "user.h"
 
-int ExecEdosProgram(const uint8_t *raw, size_t size, char *const argv[], OsApi *api) {
+int ExecEdosProgram(const uint8_t *raw, size_t size, char *const argv[], OsApi *api, const char *path) {
     const EdosExecHeader *h = (const EdosExecHeader *)raw;
     if (size < sizeof(*h) || h->magic != EDOS_MAGIC || h->version != EDOS_VERSION || !h->reserved ||
         h->reserved > h->file_size || (h->reserved & 4095) || !(h->flags & EDOS_FLAG_SPLIT) ||
@@ -45,7 +45,7 @@ int ExecEdosProgram(const uint8_t *raw, size_t size, char *const argv[], OsApi *
     if (perm) {
         memset(perm, 'W', pages);
         memset(perm, 'X', h->reserved / 4096);
-        rc = UserRun(base, h->mem_size, perm, h->entry_offset, stackSize, argv, api);
+        rc = UserRun(base, h->mem_size, perm, h->entry_offset, stackSize, argv, api, path);
         return rc; // UserRun consumed the image and permissions.
     }
     VmmFree(base);

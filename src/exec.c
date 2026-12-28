@@ -9,7 +9,6 @@
 #include <keyboard.h>
 #include <sys/errno.h>
 
-extern int ExecEdosProgram(const uint8_t *, size_t, char *const [], OsApi *);
 extern const OsFileApi NativeFiles;
 extern const OsClockApi NativeClock;
 extern OsFramebuffer ConsoleFramebuffer(void);
@@ -136,7 +135,7 @@ int ExecPeProgram(const char *path, char *const argv[]) {
     };
 
     if (((EdosExecHeader *)raw)->magic == EDOS_MAGIC) {
-        int rc = ExecEdosProgram(raw, bytes, argv, &api);
+        int rc = ExecEdosProgram(raw, bytes, argv, &api, path);
         free(raw);
         return rc;
     }
@@ -218,7 +217,7 @@ int ExecPeProgram(const char *path, char *const argv[]) {
             }
         }
     }
-    rc = UserRun(image, size, perm, opt->AddressOfEntryPoint, stack, argv, &api);
+    rc = UserRun(image, size, perm, opt->AddressOfEntryPoint, stack, argv, &api, NULL);
     image = perm = NULL; // ownership transferred to UserRun
 done:
     free(perm);

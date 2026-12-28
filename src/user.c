@@ -1,4 +1,8 @@
 #include "user.h"
+#include "installer.h"
+#include <strings.h>
+#include <unistd.h>
+#include "boot_commands.h"
 #include "user_fd.h"
 #include "heap.h"
 #include "thread.h"
@@ -38,7 +42,7 @@ struct UserProcess {
     char *const *execEnv;
     uint8_t *image, *permissions, *block;
     size_t size, entry, stack;
-    int argc, loading, fault;
+    int argc, loading, fault, shell, setupClient;
     void *heap;
     size_t heapSize;
     UserFd files[OS_FD_LIMIT];
@@ -147,6 +151,33 @@ static int checkVector(UserProcess *p, uintptr_t v) {
     return E2BIG;
 }
 
+// Only the kernel's initial launch receives the console service capability.
+// Neither a matching argv[0], nor a fork or exec inherits it.
+static char *const shellArgs[] = {"C:/bin/sh.exe", NULL};
+int UserStartShell(void) {
+    return ExecPeProgram(shellArgs[0],shellArgs);
+}
+
+static int listNames(const char *path, char *out, unsigned capacity) {
+    FsDirEntry dir;
+    char full[256];
+    if (!FsResolvePath(path,full) || !FsFindPath((const CHAR8 *)full,&dir)) {
+        errno=ENOENT;
+        return -1;
+    }
+    if (!dir.IsDirectory) { errno=ENOTDIR; return -1; }
+    FsDirEntry *entries=HeapTryAlloc(capacity*sizeof(*entries));
+    if (!entries) { errno=ENOMEM; return -1; }
+    unsigned count=FsListDir(&dir,entries,capacity);
+    for (unsigned i=0;i<count;i++) {
+        const CHAR8 *name=entries[i].LongName[0] ? entries[i].LongName : entries[i].Name;
+        strncpy(out+i*256,(const char *)name,255);
+        out[i*256+255]=0;
+    }
+    free(entries);
+    return count;
+}
+
 static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b, uintptr_t c) {
     OsApi *api = &p->api;
     const OsFileApi *f = api->Files;
@@ -157,7 +188,40 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
         p->error = EPERM;
         return -1;
     }
+    if (!api->Spawn && op >= SYS_GETCWD) {
+        p->error = EPERM;
+        return -1;
+    }
     switch (op) {
+    case SYS_READLINE:
+        if (c<2 || c>4096 || !VALID(b,c,1)) break;
+        return FdCall(api,p->files,op,a,b,c);
+    case SYS_ADD_FEATURES:
+        if (!p->setupClient || InstallerActive || FsSystemDisk() < 0 || !FsIsEfs(2)) {
+            p->error = EPERM;
+            return -1;
+        }
+        RunSetup();
+        return 0;
+    case SYS_SHELL_COMMAND: {
+        if (!p->shell) { p->error=EPERM; return -1; }
+        if (!stringOk(p,a,BOOT_LINE_SIZE)) break;
+        char line[BOOT_LINE_SIZE];
+        strcpy(line,(const char *)a);
+        return ShellCommand(line);
+    }
+    case SYS_LIST_NAMES:
+        if (c && c<=1024 && stringOk(p,a,256) && VALID(b,c*256,1))
+            return listNames((const char *)a,(char *)b,c);
+        break;
+    case SYS_GETCWD:
+        if (c==256 && VALID(b,c,1)) return getcwd((char *)b,c) ? 0 : -1;
+        break;
+    case SYS_CHDIR:
+        // The legacy DOS filesystem has one working directory per drive.
+        if (!p->shell) { p->error=EPERM; return -1; }
+        if (stringOk(p,a,256)) return chdir((const char *)a);
+        break;
     case SYS_EXIT:
         UserLeave((int)a);
     case SYS_PRINT:
@@ -468,7 +532,7 @@ nomem:
 }
 
 int UserRun(void *image, size_t size, uint8_t *permissions, size_t entry, size_t stack,
-            char *const argv[], OsApi *api) {
+            char *const argv[], OsApi *api, const char *path) {
     int valid = userEnabled && api && entry < size && permissions[entry / 4096] == 'X';
     UserProcess *p = valid ? HeapTryAlloc(sizeof *p) : NULL;
     if (!p) {
@@ -481,6 +545,11 @@ int UserRun(void *image, size_t size, uint8_t *permissions, size_t entry, size_t
     *p = (UserProcess){.api = *api, .image = image, .permissions = permissions,
                        .size = size, .entry = entry, .stack = PAGE_ROUND(stack),
                        .depth = caller ? caller->depth + !replacing : 1};
+    p->shell = !caller && argv == shellArgs;
+    // Use the file the loader opened. An arbitrary argv[0] cannot grant access.
+    char resolved[256];
+    p->setupClient = path && FsResolvePath(path, resolved) &&
+                     !strcasecmp(resolved, "C:/usr/bin/SETUP.EXE");
     int rc = prepare(p, argv, replacing ? caller->execEnv : NULL);
     if (rc) {
         discard(p);

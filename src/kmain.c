@@ -22,6 +22,8 @@
 #include "thread.h"
 
 #include "installer.h"
+#include "user.h"
+#include <errno.h>
 extern int RunDosProgram(int argc, char **argv);
 extern const char *GetCurrentWorkingDir(void);
 extern volatile BOOLEAN gInEmu2; // Expose from syscalls.c
@@ -284,63 +286,13 @@ static BOOLEAN NextAutoexecLine(char **cursor, char line[BOOT_LINE_SIZE], BOOLEA
     return FALSE;
 }
 
-int KernelShell(const BootInfo *info) {
-    SerialInit();
-    ClockInit();
-    setvbuf(stdout, NULL, _IONBF, 0);
-    setvbuf(stderr, NULL, _IONBF, 0);
-
-    BOOLEAN cdBoot = info->BootDrivePartitionLba == BOOT_FROM_CDROM;
-    BOOLEAN disks = DiskControllerInit();
-    if (disks) printf("Storage initialized (Bus=%d)\n", DiskGetActiveBus());
-    BOOLEAN cdMounted = IsoMount(cdBoot);
-    BOOLEAN diskMounted = FsMount(cdBoot, info->Startup.volumeId);
-    if (diskMounted) {
-        for (unsigned i=0; i<FsFatCount(); ++i)
-            printf("%c: %s volume mounted%s\n", 'C'+i, FsIsEfs(i+2) ? "EFS" : "FAT",
-                   cdBoot && !i ? " (read-only)" : "");
-    } else printf("WARNING: Failed to mount the system volume.\n");
-    if (cdMounted)
-        printf("%c: ISO9660 CD-ROM mounted (read-only)\n", 'C' + FsFatCount());
-
-    ThreadInit();
-    KbdStartWorker();
-    if (diskMounted && ThreadCreate(FatFlushThread, NULL, 16384) < 0)
-        printf("WARNING: FAT write-back thread unavailable.\n");
-
-    IpBoot();
-    printf("Welcome to EFI64-DOS!\n\n");
-
-    const BootCommands *startup = &info->Startup;
-    unsigned pending = 0;
-    BOOLEAN echo = TRUE;
-    char *script = NULL;
-    if (diskMounted) script = LoadAutoexec();
-    else pending = startup->count;
-
-    char line[BOOT_LINE_SIZE];
-    while (1) {
-        BOOLEAN fromScript = NextAutoexecLine(&script, line, &echo);
-        if (!fromScript) {
-            char cwd[256] = "/";
-            getcwd(cwd, sizeof(cwd));
-            for (char *s = cwd; *s; s++) {
-                if (*s == '/') *s = '\\';
-            }
-            printf("%s%s> ", cwd[1] == ':' ? "" : "C:", cwd);
-            if (startup->count <= BOOT_LINES && pending < startup->count) {
-                memcpy(line, startup->line[pending++], sizeof line);
-                line[sizeof line - 1] = 0;
-                printf("%s\n", line);
-            } else {
-                ConsoleReadLine(line, sizeof(line));
-            }
-        }
-
+// DOS batch and boot-menu syntax is retained for startup commands.
+static int runCommand(char *line, int service) {
+    do {
         if (line[0] && line[1] == ':' && !line[2]) {
             if (chdir(line)) {
-                if (fromScript) script = NULL;
                 printf("Invalid drive\n");
+                return -1;
             }
         } else if (FileCommand(line)) {
             continue;
@@ -362,12 +314,8 @@ int KernelShell(const BootInfo *info) {
             if (!strcasecmp(line, "net off") || !strcasecmp(line, "net test"))
                 IpStop();
             NetCommand(line + (line[3] ? 4 : 3));
-        } else if (!strcasecmp(line, "setup")) {
-            RunSetup();
-        } else if (!strcasecmp(line, "install")) {
-            RunInstaller(info->RuntimeServices != NULL);
         } else if (!strcasecmp(line, "help")) {
-            printf("Available commands: ver, help, net [test|off], dhcp, dns HOST, ntp [HOST [local [gateway]]], install, setup, cls, echo, dir [path], type, copy, mkdir, del, ren, cd, C:, D:, dos, java, cpu [386|486], video [vga|voodoo3], bootc [rw]\n");
+            printf("Available commands: ver, help, net [test|off], dhcp, dns HOST, ntp [HOST [local [gateway]]], setup.exe, cls, echo, dir [path], type, copy, mkdir, del, ren, cd, C:, D:, dos, java, cpu [386|486], video [vga|voodoo3], bootc [rw]\n");
         } else if (!strncasecmp(line, "video", 5) && (!line[5] || line[5] == ' ')) {
             if (!strcasecmp(line, "video voodoo3")) v3_enabled = 1;
             else if (!strcasecmp(line, "video vga")) v3_enabled = 0;
@@ -430,9 +378,8 @@ int KernelShell(const BootInfo *info) {
             const char *target = (line[2] == ' ') ? (line + 3) : (line + 2);
             while (*target == ' ' || *target == '\t') target++;
             if (chdir(target) != 0) {
-                if (fromScript) script = NULL;
-                else pending = startup->count;
                 printf("Invalid directory\n");
+                return -1;
             }
         } else if (!strcasecmp(line, "pwd")) {
             printf("%s", GetCurrentWorkingDir());
@@ -441,10 +388,10 @@ int KernelShell(const BootInfo *info) {
             IpStop();
             NetShutdown();
             printf("Bye!");
-            break;
+            return 1;
         } else if (strncasecmp(line, "java", 4) == 0 && (line[4] == '\0' || line[4] == ' ' || line[4] == '\t')) {
             // Preserve DOS backslashes and allow quoted JAR names and arguments.
-            char *jargv[sizeof(line) / 2];
+            char *jargv[BOOT_LINE_SIZE / 2 + 1];
             int jargc = 0;
             char *src = line, *dst = line;
             int quoted = 0;
@@ -467,6 +414,7 @@ int KernelShell(const BootInfo *info) {
             int status = RunJavaClass(jargc, jargv);
             if (status) printf("[Java exited with code %d]\n", status);
         } else if (line[0] != '\0') {
+            if (service) { errno=EINVAL; return -1; }
             char *argv[16];
             int argc = 0;
             char *p = line;
@@ -502,8 +450,91 @@ int KernelShell(const BootInfo *info) {
                 }
             }
         }
+    } while (0);
+    return 0;
+}
+
+int ShellCommand(char *line) {
+    static const char *const commands[] = {
+        "net","ntp","dns","dhcp","ver","cls","dir","copy",
+        "del","ren","mkdir","dos","java","video","cpu","bootc"
+    };
+    size_t n = strcspn(line," ");
+    for (unsigned i=0; i<sizeof commands/sizeof *commands; ++i) {
+        if (strlen(commands[i])==n && !memcmp(commands[i],line,n)) {
+            return runCommand(line,1);
+        }
+    }
+    errno=EINVAL;
+    return -1;
+}
+
+static _Noreturn void shellPanic(const char *reason) {
+    FsSerialPrintf("Kernel panic: /bin/sh.exe %s\n",reason);
+    printf("\nKernel panic: /bin/sh.exe %s\n",reason);
+    fflush(stdout);
+    for (;;) __asm__ volatile("cli; hlt");
+}
+
+int KernelShell(const BootInfo *info) {
+    SerialInit();
+    ClockInit();
+    setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
+
+    BOOLEAN cdBoot = info->BootDrivePartitionLba == BOOT_FROM_CDROM;
+    BOOLEAN disks = DiskControllerInit();
+    if (disks) printf("Storage initialized (Bus=%d)\n", DiskGetActiveBus());
+    BOOLEAN cdMounted = IsoMount(cdBoot);
+    BOOLEAN diskMounted = FsMount(cdBoot, info->Startup.volumeId);
+    if (diskMounted) {
+        for (unsigned i=0; i<FsFatCount(); ++i)
+            printf("%c: %s volume mounted%s\n", 'C'+i, FsIsEfs(i+2) ? "EFS" : "FAT",
+                   cdBoot && !i ? " (read-only)" : "");
+    } else printf("WARNING: Failed to mount the system volume.\n");
+    if (cdMounted)
+        printf("%c: ISO9660 CD-ROM mounted (read-only)\n", 'C' + FsFatCount());
+
+    ThreadInit();
+    KbdStartWorker();
+    if (diskMounted && ThreadCreate(FatFlushThread, NULL, 16384) < 0)
+        printf("WARNING: FAT write-back thread unavailable.\n");
+
+    IpBoot();
+    printf("Welcome to EFI64-DOS!\n\n");
+
+    FsDirEntry shell;
+    if (!diskMounted || !FsFindPath((const CHAR8 *)"C:/bin/sh.exe",&shell) || shell.IsDirectory)
+        shellPanic("not found");
+
+    char line[BOOT_LINE_SIZE];
+    BOOLEAN echo = TRUE;
+    char *script = LoadAutoexec();
+    while (NextAutoexecLine(&script,line,&echo)) {
+        int rc=runCommand(line,0);
+        if (rc>0) return 0;
+        if (rc<0) break;
+    }
+    const BootCommands *startup=&info->Startup;
+    for (unsigned i=0; startup->count<=BOOT_LINES && i<startup->count; ++i) {
+        memcpy(line,startup->line[i],sizeof line);
+        line[sizeof line-1]=0;
+        // Disk installation is a boot-menu action, never a shell command.
+        if (!strcasecmp(line, "install")) {
+            RunInstaller(info->RuntimeServices != NULL);
+            continue;
+        }
+        printf("%s\n",line);
+        int rc=runCommand(line,0);
+        if (rc>0) return 0;
+        if (rc<0) break;
     }
 
+    FsSerialPrintf("Starting /bin/sh.exe\n");
+    int rc=UserStartShell();
+    if (rc<0) shellPanic(rc==-1 ? "not found or unreadable" : "could not start");
+    IpStop();
+    NetShutdown();
     (void)FsFlushWrites();
-    return 0;
+    return rc;
 }
