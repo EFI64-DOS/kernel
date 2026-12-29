@@ -1515,7 +1515,7 @@ int pipe(int pipefd[2]) {
     return -1;
 }
 
-// Kernel-hosted PDCurses (Setup) reads the keyboard directly. Only Ring 3
+// Kernel-hosted ncurses (Setup) reads the keyboard directly. Only Ring 3
 // programs need to change the terminal signal policy.
 int edos_tty_raw(int enabled) {
     (void)enabled;

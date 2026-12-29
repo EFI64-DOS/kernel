@@ -12,11 +12,11 @@ add_subdirectory(common)
 target_link_libraries(KERNEL.EXE PRIVATE
         kernel_platform efi64dos_printf emu2 zlib
         # Use the curses archive without the userland startup/link flags.
-        kernel_curses
+        kernel_ncurses
         "${NEWLIB_DIR}/lib/libc.a"
         "${NEWLIB_DIR}/lib/libm.a")
 
 # Build the volume driver with the same ABI as the kernel.
 target_sources(KERNEL.EXE PRIVATE ../efs/src/efs.c)
-target_include_directories(KERNEL.EXE PRIVATE ../efs/include ../curses/upstream)
+target_include_directories(KERNEL.EXE PRIVATE ../efs/include)
 set_source_files_properties(../efs/src/efs.c PROPERTIES COMPILE_OPTIONS "-O2")
