@@ -998,7 +998,7 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
         KlogClear();
         return 0;
     case SYS_VOLUME: {
-        if (a!=OS_TMPFS_DEV && (a<2 || a>=26 || a>=FsDriveCount())) return jobError(p,ENODEV);
+        if (a!=OS_TMPFS_DEV && (a<2 || a>=26 || !FsPresent(a))) return jobError(p,ENODEV);
         if (!VALID(b,sizeof(OsVolumeSpace),1)) break;
         UINT32 sectors,total,available;
         if (!FsVolumeSpace(a,&sectors,&total,&available)) return jobError(p,EIO);

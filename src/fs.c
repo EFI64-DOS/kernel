@@ -120,6 +120,7 @@ typedef struct VvfatReadOnly {
 
 typedef struct {
     unsigned disk;
+    BOOLEAN offline;
     Efs *efs;
     BOOLEAN installerDisk;
     BOOLEAN vvfat;
@@ -240,8 +241,19 @@ static BOOLEAN WriteDisk(unsigned disk, UINT64 sector, UINT32 count, const VOID 
     return DiskWriteSectors(disk, sector, count, data);
 }
 
-unsigned FsFatCount(void) { return volumeCount; }
-unsigned FsDriveCount(void) { return 2 + volumeCount + (IsoBlocks() != 0); }
+// Keep the ISO drive at its boot-time letter when removable disks appear.
+static unsigned isoIndex=24;
+unsigned FsFatCount(void) { return isoIndex<24?isoIndex:volumeCount; }
+unsigned FsDriveCount(void) {
+    unsigned limit=volumeCount;
+    if (isoIndex<24 && limit<=isoIndex) limit=isoIndex+1;
+    return 2+limit;
+}
+
+BOOLEAN FsPresent(unsigned drive) {
+    if (drive<2 || drive>=FsDriveCount()) return FALSE;
+    return drive-2==isoIndex || !volumes[drive-2].offline;
+}
 
 BOOLEAN FsIsEfs(unsigned drive) {
     return drive >= 2 && drive < 2 + volumeCount && volumes[drive-2].efs != NULL;
@@ -259,7 +271,7 @@ int FsRootLink(const char *full, char target[16]) {
 }
 
 static BOOLEAN SelectVolume(unsigned drive) {
-    if (drive < 2 || drive >= 2 + volumeCount) return FALSE;
+    if (drive < 2 || drive >= 2 + volumeCount || drive-2==isoIndex || volumes[drive-2].offline) return FALSE;
     volume = &volumes[drive - 2];
     return TRUE;
 }
@@ -737,48 +749,53 @@ static Efs *PathFs(const char *path) {
     return FsTmpPath(2 + (volume - volumes), path) ? tmpfs : volume->efs;
 }
 
-static void MountVolume(unsigned disk, UINT64 foundLba, UINT64 limit) {
-    if (volumeCount >= 24 || !limit) return;
+static int MountVolume(unsigned disk, UINT64 foundLba, UINT64 limit) {
+    if (!limit) return 0;
+    unsigned index=volumeCount?1:0; // Never assign a replacement disk to C:.
+    while (index<24 && (index==isoIndex || (index<volumeCount && !volumes[index].offline))) index++;
+    if (index>=24) return 0;
     for (unsigned i = 0; i < volumeCount; ++i)
-        if (volumes[i].disk == disk && volumes[i].PartStartLba == foundLba) return;
-    volume = &volumes[volumeCount];
+        if (!volumes[i].offline && volumes[i].disk == disk && volumes[i].PartStartLba == foundLba) return 0;
+    volume = &volumes[index];
     memset(volume, 0, sizeof(*volume));
+    volume->offline=TRUE;
     volume->disk = disk;
-    if (!ReadDisk(disk, foundLba, 1, gSectorBuf)) return;
+    if (!ReadDisk(disk, foundLba, 1, gSectorBuf)) return 0;
     uint64_t magic;
     memcpy(&magic, gSectorBuf, sizeof magic);
     if (magic == EFS_MAGIC) {
         uint64_t blocks;
         memcpy(&blocks, gSectorBuf + 8, sizeof blocks);
         if (!blocks || blocks > UINT32_MAX / 8 || blocks * 8 > limit ||
-            foundLba + blocks * 8 < foundLba) return;
+            foundLba + blocks * 8 < foundLba) return 0;
         volume->PartStartLba = foundLba;
         volume->VolumeSectors = blocks * 8;
         EfsDevice dev = {volume, blocks, EfsDiskRead, disk == CD_DISK ? NULL : EfsDiskWrite, EfsTime};
         int rc = efs_mount(&volume->efs, &dev);
         if (rc) {
             FsSerialPrintf("EFS mount failed: %s\n", efs_error(rc));
-            return;
+            return 0;
         }
         efs_dos_lookup(volume->efs);
         volume->SectorsPerClust = 8;
         volume->TotalClusters = blocks - efs_info(volume->efs)->data_start_blk;
-        FsSerialPrintf("EFS mount: %c: start=%llu blocks=%u\n", 'C'+volumeCount,
+        FsSerialPrintf("EFS mount: %c: start=%llu blocks=%u\n", 'C'+index,
                        (unsigned long long)foundLba, (unsigned)blocks);
-        ++volumeCount;
-        return;
+        volume->offline=FALSE;
+        if (index>=volumeCount) volumeCount=index+1;
+        return 1;
     }
     FatBpb *bpb = (FatBpb *)gSectorBuf;
-    if (!IsValidFatBpb(bpb)) return;
+    if (!IsValidFatBpb(bpb)) return 0;
     UINT32 rootDirSectors = ((bpb->RootEntryCount * 32) + 511) / 512;
     UINT32 fatSize = (bpb->FatSize16 != 0) ? bpb->FatSize16 : bpb->ext.fat32.FatSize32;
     UINT32 totalSectors = (bpb->TotalSectors16 != 0) ? bpb->TotalSectors16 : bpb->TotalSectors32;
     UINT64 dataStart = bpb->ReservedSectors + (UINT64)bpb->NumFats * fatSize + rootDirSectors;
-    if (totalSectors > limit || dataStart >= totalSectors || foundLba + totalSectors < foundLba) return;
+    if (totalSectors > limit || dataStart >= totalSectors || foundLba + totalSectors < foundLba) return 0;
     volume->rootEntries = bpb->RootEntryCount;
     UINT32 dataSectors = totalSectors - dataStart;
     UINT32 totalClusters = dataSectors / bpb->SectorsPerCluster;
-    if (!totalClusters || totalClusters > 0x0ffffff5) return;
+    if (!totalClusters || totalClusters > 0x0ffffff5) return 0;
     if (totalClusters < 4085) {
         volume->FatType = FAT_TYPE_FAT12;
     } else if (totalClusters < 65525) {
@@ -787,9 +804,9 @@ static void MountVolume(unsigned disk, UINT64 foundLba, UINT64 limit) {
         volume->FatType = FAT_TYPE_FAT32;
     }
     unsigned bits = volume->FatType == FAT_TYPE_FAT12 ? 12 : volume->FatType == FAT_TYPE_FAT16 ? 16 : 32;
-    if ((UINT64)(totalClusters + 2) * bits > (UINT64)fatSize * 4096) return;
+    if ((UINT64)(totalClusters + 2) * bits > (UINT64)fatSize * 4096) return 0;
     if (bits == 32 && (bpb->ext.fat32.RootCluster < 2 ||
-                       bpb->ext.fat32.RootCluster >= totalClusters + 2)) return;
+                       bpb->ext.fat32.RootCluster >= totalClusters + 2)) return 0;
     volume->PartStartLba = foundLba;
     volume->VolumeSectors = totalSectors;
     volume->SectorsPerClust = bpb->SectorsPerCluster;
@@ -806,7 +823,9 @@ static void MountVolume(unsigned disk, UINT64 foundLba, UINT64 limit) {
     FsSerialPrintf("FAT mount: type=%u start=%llu sectors/cluster=%u clusters=%u\n",
                    (unsigned)volume->FatType, (unsigned long long)volume->PartStartLba,
                    volume->SectorsPerClust, volume->TotalClusters);
-    ++volumeCount;
+    volume->offline=FALSE;
+    if (index>=volumeCount) volumeCount=index+1;
+    return 1;
 }
 
 static BOOLEAN Extended(UINT8 type) {
@@ -826,9 +845,7 @@ static void ScanDisk(unsigned disk) {
     MbrSector mbr;
     if (!ReadDisk(disk, 0, 1, &mbr)) return;
     if (!memcmp(&mbr, "EFS1", 4) || IsValidFatBpb((FatBpb *)&mbr)) {
-        unsigned before = volumeCount;
-        MountVolume(disk, 0, ~0ULL);
-        if (before != volumeCount) return;
+        if (MountVolume(disk,0,~0ULL)) return;
     }
     if (mbr.Signature != 0xaa55) return;
     if (mbr.Partitions[0].PartitionType == 0xee) {
@@ -838,7 +855,7 @@ static void ScanDisk(unsigned disk) {
         UINT32 size = header.SizeOfPartitionEntry;
         if (header.Signature != GPT_MAGIC || size < sizeof(GptEntry) ||
             size > 512 || 512 % size) return;
-        for (unsigned i = 0; i < header.NumPartitionEntries && i < 4096 && volumeCount < 24; ++i) {
+        for (unsigned i = 0; i < header.NumPartitionEntries && i < 4096; ++i) {
             unsigned off = i * size;
             if (!(off % 512) && !ReadDisk(disk, header.PartitionEntriesLba + off/512, 1, sector)) break;
             GptEntry *e = (GptEntry *)(sector + off % 512);
@@ -848,17 +865,15 @@ static void ScanDisk(unsigned disk) {
         }
         return;
     }
-    for (unsigned i = 0; i < 4 && volumeCount < 24; ++i) {
+    for (unsigned i = 0; i < 4; ++i) {
         MbrPartition p = mbr.Partitions[i];
         if (!p.PartitionType || !p.StartLba) continue;
         if (!Extended(p.PartitionType)) {
-            unsigned before = volumeCount;
-            MountVolume(disk, p.StartLba, p.SizeInSectors);
-            if (volumeCount != before) {
-                volumes[before].installerDisk = !memcmp(mbr.BootCode + 440, "EF95", 4);
+            if (MountVolume(disk, p.StartLba, p.SizeInSectors)) {
+                volume->installerDisk = !memcmp(mbr.BootCode + 440, "EF95", 4);
                 // MountVolume left the partition boot sector in gSectorBuf.
                 const FatBpb *bpb = (const FatBpb *)gSectorBuf;
-                volumes[before].vvfat = volumes[before].FatType == FAT_TYPE_FAT16 &&
+                volume->vvfat = volume->FatType == FAT_TYPE_FAT16 &&
                     !memcmp(mbr.BootCode + 440, "\xfa\xfd\x1a\xbe", 4) &&
                     bpb->ext.fat16.VolumeId == 0xfabe1afd &&
                     !memcmp(bpb->OemName, "MSWIN4.1", 8);
@@ -866,7 +881,7 @@ static void ScanDisk(unsigned disk) {
             continue;
         }
         UINT64 base = p.StartLba, next = base;
-        for (unsigned n = 0; n < 128 && volumeCount < 24; ++n) {
+        for (unsigned n = 0; n < 128; ++n) {
             MbrSector ebr;
             if (!ReadDisk(disk, next, 1, &ebr) || ebr.Signature != 0xaa55) break;
             MbrPartition logical = ebr.Partitions[0], link = ebr.Partitions[1];
@@ -1147,6 +1162,10 @@ BOOLEAN FsMount(BOOLEAN cdBoot, UINT32 volumeId, const void *media, UINT32 count
         return FALSE;
     }
     MountOsr();
+    if (IsoBlocks() && volumeCount<24) {
+        isoIndex=volumeCount;
+        volumes[isoIndex]=(DiskVolume){.disk=CD_DISK,.offline=TRUE};
+    }
     return volumeCount != 0;
 }
 
@@ -1171,7 +1190,7 @@ BOOLEAN FsReadVolumeSectors(UINT32 sector, UINT32 count, VOID *buffer) {
 // The BIOS numbers physical disks, while DOS letters enumerate partitions.
 // Expose only disks with mounted FAT volumes and only their MBR and FAT ranges.
 static BOOLEAN FirstFatOnDisk(unsigned i) {
-    if (volumes[i].efs) return FALSE;
+    if (volumes[i].offline || volumes[i].efs) return FALSE;
     for (unsigned j = 0; j < i; ++j)
         if (!volumes[j].efs && volumes[i].disk == volumes[j].disk) return FALSE;
     return TRUE;
@@ -1344,7 +1363,7 @@ BOOLEAN FsVolumeSpace(unsigned drive, UINT32 *sectors, UINT32 *total, UINT32 *av
         *sectors = EFS_BLOCK_SIZE / 512;
         *total = TMP_BLOCKS;
         if (available) *available = efs_info(tmpfs)->free_blocks;
-    } else if (IsoBlocks() && drive == 2 + volumeCount) {
+    } else if (IsoBlocks() && drive == 2 + isoIndex) {
         *sectors = 4;
         *total = IsoBlocks();
         if (available) *available = 0;
@@ -2417,4 +2436,36 @@ int FsPublishAccounts(int secret,const char *data,size_t len) {
         return EIO;
     }
     return 0;
+}
+
+// Called only by the cooperative I/O worker, outside disk transfers.
+void FsDiskAttached(unsigned disk) {
+    DiskVolume *saved=volume;
+    ScanDisk(disk);
+    volume=saved;
+}
+
+void FsDiskDetached(unsigned disk) {
+    if ((int)disk==systemDisk) systemDisk=-2;
+    // Drop pending writes to removed media, preserving FIFO order elsewhere.
+    unsigned kept=0;
+    for (unsigned i=0;i<gWriteCount;i++) {
+        unsigned src=(gWriteHead+i)%FAT_WRITE_BUFFER_SECTORS;
+        if (writeDisks[src]==disk) continue;
+        unsigned dst=(gWriteHead+kept++)%FAT_WRITE_BUFFER_SECTORS;
+        if (src==dst) continue;
+        writeDisks[dst]=writeDisks[src];
+        gWriteLbas[dst]=gWriteLbas[src];
+        memcpy(gWriteData[dst],gWriteData[src],512);
+    }
+    gWriteCount=kept;
+    for (unsigned i=0;i<volumeCount;i++) {
+        DiskVolume *v=volumes+i;
+        if (v->offline || v->disk!=disk) continue;
+        FsDisconnectFiles(i+2);
+        if (v->efs) efs_unmount(v->efs);
+        *v=(DiskVolume){.disk=UINT32_MAX,.offline=TRUE};
+        FsSerialPrintf("USB: unmounted %c:\n",'C'+i);
+    }
+    while (volumeCount>1 && volumes[volumeCount-1].offline) volumeCount--;
 }

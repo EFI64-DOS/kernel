@@ -82,7 +82,7 @@ BOOLEAN FsIsCdPath(const char *path) {
 // Normalize once, without permitting .. to escape a drive root.
 static BOOLEAN normalizePath(const char *path, char out[256]) {
     int drive = baseDrive(path);
-    if (drive < 2 || (unsigned)drive >= FsDriveCount()) return FALSE;
+    if (!FsPresent(drive)) return FALSE;
     if (*path && path[1] == ':') path += 2;
     out[0] = 'A' + drive;
     out[1] = ':';
@@ -128,7 +128,7 @@ BOOLEAN FsResolvePath(const char *path,char out[256]) {
     if (strncasecmp(out,"C:/mnt/",7)) return TRUE;
     char letter=out[7];
     if (letter>='a' && letter<='z') letter-='a'-'A';
-    if (letter<'D' || letter>'Z' || (unsigned)(letter-'A')>=FsDriveCount() ||
+    if (letter<'D' || letter>'Z' || !FsPresent(letter-'A') ||
         (out[8] && out[8]!='/')) return FALSE;
     out[0]=letter;
     if (!out[8]) out[3]=0;
@@ -409,6 +409,7 @@ int memcmp(const void *s1, const void *s2, size_t n) {
 
 typedef struct {
     BOOLEAN    InUse;
+    BOOLEAN    Disconnected;
     BOOLEAN    Writable;
     BOOLEAN    Dirty;
     int        RamIndex;  // >= 0 if backed by gRamFiles, -1 if backed by FAT
@@ -505,9 +506,25 @@ static RamFileEntry *CreateRamFile(const char *path, BOOLEAN isDir) {
     return NULL;
 }
 
+void FsDisconnectFiles(unsigned drive) {
+    for (int i=FIRST_FILE_FD;i<MAX_OPEN_FILES;i++) {
+        OpenFileSlot *slot=&gOpenFiles[i];
+        if (slot->InUse && slot->RamIndex<0 && slot->Entry.Drive==drive)
+            slot->Disconnected=TRUE;
+    }
+    for (unsigned i=0;i<MAX_THREADS;i++) {
+        WorkingDirs *w=working+i;
+        w->dirs[drive][0]=0;
+        if (w->drive==(int)drive) w->drive=2;
+        char *cwd=w->dirs[2];
+        if (!strncasecmp(cwd,"/mnt/",5) && (cwd[5]&~32)=='A'+drive &&
+            (!cwd[6] || cwd[6]=='/')) strcpy(cwd,"/");
+    }
+}
+
 static OpenFileSlot *GetFileSlot(int fd) {
     if (fd < FIRST_FILE_FD || fd >= MAX_OPEN_FILES) return NULL;
-    if (!gOpenFiles[fd].InUse) return NULL;
+    if (!gOpenFiles[fd].InUse || gOpenFiles[fd].Disconnected) return NULL;
     return &gOpenFiles[fd];
 }
 
@@ -717,6 +734,7 @@ static void ReleaseFileSlot(OpenFileSlot *slot) {
         free(slot->DataCache);
         slot->DataCache = NULL;
     }
+    slot->Disconnected=FALSE;
     slot->InUse    = FALSE;
     slot->Writable = FALSE;
     slot->RamIndex = -1;
@@ -725,7 +743,15 @@ static void ReleaseFileSlot(OpenFileSlot *slot) {
     slot->Offset   = 0;
 }
 
+static int disconnected(int file) {
+    if (file<FIRST_FILE_FD || file>=MAX_OPEN_FILES || !gOpenFiles[file].Disconnected) return 0;
+    ReleaseFileSlot(gOpenFiles+file);
+    errno=EIO;
+    return 1;
+}
+
 int close(int file) {
+    if (disconnected(file)) return -1;
     if (CommitOpenFile(file)) return -1;
     ReleaseFileSlot(GetFileSlot(file));
     return 0;
@@ -734,6 +760,7 @@ int close(int file) {
 // fclose consumes the stream even when write-back fails. Release its
 // descriptor in both cases and report the error to the application's libc.
 static int NativeClose(int file) {
+    if (disconnected(file)) return -1;
     OpenFileSlot *slot = GetFileSlot(file);
     if (!slot) { errno = EBADF; return -1; }
     int result = slot->Writable ? fsync(file) : 0;
@@ -1072,6 +1099,7 @@ __attribute__((noinline)) int RunDosProgram(int argc, char **argv) {
     }
     setenv("EMU2_DRIVE_C", "/", 1);
     for (unsigned d = 3; d < FsDriveCount(); ++d) {
+        if (!FsPresent(d)) continue;
         char env[] = "EMU2_DRIVE_D", root[] = "D:/";
         env[sizeof(env)-2] = root[0] = 'A' + d;
         setenv(env, root, 1);

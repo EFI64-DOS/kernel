@@ -35,7 +35,7 @@ int DevList(int node,char *out,unsigned capacity) {
     unsigned n=0;
     if (node==MNT_DIR) {
         for (unsigned i=3;i<FsDriveCount() && i<26 && n<capacity;i++)
-            snprintf(out+256*n++,256,"%c",'A'+i);
+            if (FsPresent(i)) snprintf(out+256*n++,256,"%c",'A'+i);
     } else if (node==DEV_DIR) {
         for (unsigned i=0;i<sizeof names/sizeof *names && n<capacity;i++)
             strcpy(out+256*n++,names[i]);

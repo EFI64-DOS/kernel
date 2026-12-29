@@ -44,6 +44,7 @@ static void FatFlushThread(void *arg) {
             lastPoll=now;
             IpPoll();
             ProcNetworkPoll();
+            UsbPoll();
         }
         (void)FsFlushWrites();
         ThreadYield();
@@ -437,7 +438,7 @@ int KernelShell(const BootInfo *info) {
 
     ThreadInit();
     KbdStartWorker();
-    if (diskMounted && (ioWorker=ThreadCreate(FatFlushThread, NULL, 16384)) < 0)
+    if (diskMounted && (ioWorker=ThreadCreate(FatFlushThread, NULL, 65536)) < 0)
         printf("WARNING: FAT write-back thread unavailable.\n");
 
     IpBoot();

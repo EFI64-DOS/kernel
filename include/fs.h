@@ -45,6 +45,10 @@ int FsRootLink(const char *full, char target[16]);
 BOOLEAN FsIsEfs(unsigned drive);
 BOOLEAN FsTmpPath(unsigned drive, const char *normalizedPath);
 unsigned FsDriveCount(void);
+BOOLEAN FsPresent(unsigned drive);
+void FsDiskAttached(unsigned disk);
+void FsDiskDetached(unsigned disk);
+void FsDisconnectFiles(unsigned drive);
 int FsPathDrive(const char *path);
 BOOLEAN FsSelectFat(unsigned drive);
 typedef struct {
