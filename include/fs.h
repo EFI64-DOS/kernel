@@ -37,6 +37,7 @@ typedef struct _FsDirEntry {
 
 BOOLEAN FsMount(BOOLEAN cdBoot, UINT32 volumeId, const void *media, UINT32 count);
 struct Efs *FsSystemEfs(void);
+int FsFatPartition(unsigned disk, UINT32 start, UINT32 sectors);
 int FsSystemDisk(void); // -1 for CD, -2 when the source could not be identified
 BOOLEAN FsReadEsp(UINT32 sector, UINT32 count, VOID *buffer);
 unsigned FsFatCount(void); // Fixed disk volume count, including EFS (DOS CD offset)

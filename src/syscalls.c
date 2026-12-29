@@ -311,9 +311,9 @@ void *calloc(size_t nmemb, size_t size) {
     return p;
 }
 
-void *realloc(void *ptr, size_t size) {
+static void *resizeBlock(void *ptr, size_t size, void *(*allocate)(size_t)) {
     if (size>SIZE_MAX-15) { errno=ENOMEM; return NULL; }
-    if (!ptr) return malloc(size);
+    if (!ptr) return allocate(size);
     if (size == 0) { free(ptr); return NULL; }
 
     AllocHeader *hdr = ((AllocHeader *)ptr) - 1;
@@ -333,13 +333,21 @@ void *realloc(void *ptr, size_t size) {
         }
     }
 
-    void *newPtr = malloc(size);
+    void *newPtr = allocate(size);
     if (newPtr && hdr->Magic == ALLOC_MAGIC) {
         size_t copySz = (hdr->Size < size) ? hdr->Size : size;
         memcpy(newPtr, ptr, copySz);
         free(ptr);
     }
     return newPtr;
+}
+
+void *realloc(void *ptr, size_t size) {
+    return resizeBlock(ptr,size,malloc);
+}
+
+void *HeapTryRealloc(void *ptr, size_t size) {
+    return resizeBlock(ptr,size,HeapTryAlloc);
 }
 
 // ==========================================

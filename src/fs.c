@@ -813,6 +813,15 @@ static BOOLEAN Extended(UINT8 type) {
     return type == 5 || type == 0x0f || type == 0x85;
 }
 
+int FsFatPartition(unsigned disk, UINT32 start, UINT32 sectors) {
+    for (unsigned i=0;i<volumeCount;i++) {
+        DiskVolume *v=volumes+i;
+        if (v->disk==disk && v->PartStartLba==start && v->VolumeSectors<=sectors &&
+            (v->FatType==FAT_TYPE_FAT16 || v->FatType==FAT_TYPE_FAT32)) return i+2;
+    }
+    return -1;
+}
+
 static void ScanDisk(unsigned disk) {
     MbrSector mbr;
     if (!ReadDisk(disk, 0, 1, &mbr)) return;
@@ -1068,12 +1077,25 @@ static BOOLEAN MountSystem(BOOLEAN cd, UINT32 id) {
                 }
                 continue;
             }
-            if (memcmp(m.BootCode+432,"EFI64BL1",8)) continue;
+            // A chainloaded FAT VBR can be paired with a GRUB-owned MBR.
+            int native=!memcmp(m.BootCode+432,"EFI64BL1",8);
+            if (!native && !id) continue;
             for (unsigned j=0; j<4; ++j) {
                 MbrPartition part=m.Partitions[j];
                 if (part.PartitionType != 0xea || !part.StartLba ||
                     !ReadDisk(disk,part.StartLba,1,gSectorBuf) ||
                     memcmp(gSectorBuf,"EFS1",4) || (id && memcmp(gSectorBuf+64,&id,4))) continue;
+                if (!native) {
+                    int paired=0;
+                    for (unsigned k=0;k<4;k++) {
+                        MbrPartition a=m.Partitions[k];
+                        if (a.PartitionType==0xef && a.StartLba<part.StartLba &&
+                            a.SizeInSectors==part.StartLba-a.StartLba &&
+                            ReadDisk(disk,a.StartLba,1,gSectorBuf) &&
+                            !memcmp(gSectorBuf+432,"EFI64VB1",8)) paired=1;
+                    }
+                    if (!paired) continue;
+                }
                 if (source != -2) {
                     FsSerialPrintf("Duplicate boot EFS identifiers. Disconnect the duplicate disk.\n");
                     return FALSE;
@@ -1083,7 +1105,7 @@ static BOOLEAN MountSystem(BOOLEAN cd, UINT32 id) {
                 sectors = part.SizeInSectors;
                 for (unsigned k=0; k<4; ++k) {
                     MbrPartition esp=m.Partitions[k];
-                    if (esp.PartitionType == 0xef && esp.BootIndicator == 0x80) {
+                    if (esp.PartitionType == 0xef && esp.StartLba < start && esp.SizeInSectors == start-esp.StartLba) {
                         systemEsp = esp.StartLba;
                         espLength = esp.SizeInSectors;
                     }
