@@ -22,6 +22,7 @@ int VmmPrivate(uint64_t root,uint64_t va,const void *data,uint64_t flags);
 uint64_t VmmFork(uint64_t parent);
 int VmmCow(uint64_t root,uint64_t va);
 void VmmDestroy(uint64_t root);
+int VmmIdentityRange(uint64_t base,size_t size);
 void VmmSwitch(uint64_t root);
 void *VmmAllocate(size_t size);
 void VmmFree(void *ptr);

@@ -934,7 +934,7 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
     case SYS_REBOOT:
         if (s->uid) return jobError(p,EPERM);
         if (!FsFlushWrites()) return jobError(p,EIO);
-        __asm__ volatile("outb %0,$0x64"::"a"((unsigned char)0xfe));
+        AtkbdcReboot();
         return jobError(p,EIO);
     case SYS_CLOCK_SET: {
         if (s->uid) return jobError(p,EPERM);

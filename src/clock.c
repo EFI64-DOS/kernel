@@ -8,23 +8,15 @@
 #include "clock.h"
 #include "user.h"
 #include "font.h"
-#include "serial.h"
+#include "isa_timer.h"
 #include "thread.h"
 
 #define NS_PER_SEC 1000000000ULL
-#define PIT_HZ 1193182ULL
-#define PIT_COUNT 23864u  // about 20 ms
 #define DOS_EPOCH 1767225600LL  // synthetic 2026-01-01 UTC, as used by FAT
 
 static uint64_t frequency, origin, lastTicks;
 static uint64_t realtimeBaseNs = DOS_EPOCH * NS_PER_SEC;
 static int hasTimeSample;
-
-static uint64_t readTsc(void) {
-    uint32_t lo, hi;
-    __asm__ volatile("lfence; rdtsc; lfence" : "=a"(lo), "=d"(hi) :: "memory");
-    return ((uint64_t)hi << 32) | lo;
-}
 
 static uint64_t cpuFrequency(void) {
     unsigned a, b, c, d;
@@ -45,46 +37,20 @@ static uint64_t cpuFrequency(void) {
     return 0;
 }
 
-static uint64_t measureFrequency(void) {
-    // One-shot on PIT channel 2 with the speaker disabled. Leave the
-    // input worker's periodic interrupt on channel 0 untouched.
-    uint8_t saved = inb(0x61);
-    outb(0x61, saved & ~3u);
-    outb(0x43, 0xb0);
-    outb(0x42, PIT_COUNT & 255);
-    outb(0x42, PIT_COUNT >> 8);
-    uint64_t hz = 0;
-    if (!(inb(0x61) & 0x20)) {
-        uint64_t start = readTsc();
-        outb(0x61, (saved & ~2u) | 1u);
-        // A missing or disabled PIT must not hang early boot.
-        for (unsigned i = 0; i < 1000000; ++i) {
-            if (inb(0x61) & 0x20) {
-                uint64_t ticks = readTsc() - start;
-                if (ticks < NS_PER_SEC) hz = ticks * PIT_HZ / PIT_COUNT;
-                break;
-            }
-            __asm__ volatile("pause");
-        }
-    }
-    outb(0x61, saved);
-    return hz;
-}
-
 void ClockInit(void) {
     // Initialize once before the shell starts its interrupt worker.
     frequency = cpuFrequency();
-    if (frequency < 1000000 || frequency > 10000000000ULL) frequency = measureFrequency();
+    if (frequency < 1000000 || frequency > 10000000000ULL) frequency = PitCalibrateTsc();
     if (frequency < 1000000 || frequency > 10000000000ULL) {
         // Preserve the kernel's old estimate on machines without a usable timer.
         frequency = NS_PER_SEC;
         kprintf("Warning: TSC calibration unavailable, using 1 GHz estimate.\n");
     }
-    origin = readTsc();
+    origin = ReadTsc();
 }
 
 static uint64_t elapsedTicks(void) {
-    uint64_t now = readTsc();
+    uint64_t now = ReadTsc();
     uint64_t ticks = now > origin ? now - origin : 0;
     // A backwards TSC adjustment must never make an interval negative.
     uint64_t previous = __atomic_load_n(&lastTicks, __ATOMIC_RELAXED);

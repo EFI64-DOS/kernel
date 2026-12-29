@@ -1,6 +1,6 @@
 # EFI64-DOS Native kernel
 
-The x86-64 kernel provides [startup and shell services](src/kmain.c), [EDOS loader](src/edos.c), [PE compatibility loader](src/exec.c), storage, keyboard and console. The serial driver and boot handoff definitions live in the [shared repository](https://github.com/EFI64-DOS/shared).
+The x86-64 kernel provides [startup and shell services](src/kmain.c), [EDOS loader](src/edos.c), [PE compatibility loader](src/exec.c), storage, keyboard and console. The sibling `drivers` repository supplies storage, serial, input and framebuffer drivers. Boot handoff definitions live in the [shared repository](https://github.com/EFI64-DOS/shared).
 
 The kernel mounts FAT and [EFS](https://github.com/EFI64-DOS/efs) volumes on DOS drive letters. It probes raw disks, MBR partitions and GPT entries. EFS uses 4096-byte blocks and the existing 512-byte disk callbacks. Rebuild `bootdisk` or `bootiso` after changing `KERNEL.EXE`. See the [shell examples](https://github.com/EFI64-DOS/system#boot-volumes-and-file-commands).
 
@@ -12,7 +12,7 @@ Boot requires `/bin/sh.exe` and `/bin/RUNIT.EXE`. After boot menu commands the k
 
 ## Ethernet and time
 
-The [net repository](https://github.com/EFI64-DOS/net) supplies the PCI HAL
+The `drivers` repository supplies the PCI HAL
 and polled Intel, Realtek and NVIDIA nForce Ethernet drivers. The kernel requests a DHCP lease on net0 before PID 1. Run `net` to inspect the adapters and `net off` to
 release them. See [network time](https://github.com/EFI64-DOS/system#network-time)
 for shell configuration.

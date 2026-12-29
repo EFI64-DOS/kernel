@@ -26,6 +26,29 @@ void VmmInit(int nx) {
 
 uint64_t VmmKernelRoot(void) { return kernel; }
 
+// Validate inherited MMIO windows without dereferencing an unmapped BAR.
+// Firmware may use 1 GiB, 2 MiB or 4 KiB leaves.
+int VmmIdentityRange(uint64_t base,size_t size) {
+    if (!kernel || !size || base>=(1ull<<47) || size>(1ull<<47)-base) return 0;
+    uint64_t end=base+size;
+    if (base<USER_END && end>USER_BASE) return 0;
+    while (base<end) {
+        uint64_t *table=(void *)kernel;
+        for (int shift=39;shift>=12;shift-=9) {
+            uint64_t entry=table[(base>>shift)&511];
+            if (!(entry&PRESENT) || !(entry&VM_WRITE)) return 0;
+            if (shift==12 || (shift<39 && (entry&LARGE))) {
+                uint64_t mask=(1ull<<shift)-1;
+                if ((entry&ADDRESS&~mask)!=(base&~mask)) return 0;
+                base=(base|mask)+1;
+                break;
+            }
+            table=(void *)(entry&ADDRESS);
+        }
+    }
+    return 1;
+}
+
 void VmmSwitch(uint64_t root) {
     if (root && active() != root)
         __asm__ volatile("mov %0,%%cr3" ::"r"(root) : "memory");
