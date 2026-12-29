@@ -27,6 +27,7 @@ typedef struct Description {
     int refs, handle, flags;
     const OsFileApi *backend;
     Pipe *pipe;
+    UnixStream *socket;
 } Description;
 
 static int fail(int code) {
@@ -45,7 +46,7 @@ static int install(UserFd *slot, int handle, int flags, const OsFileApi *backend
     Description *d = HeapTryAlloc(sizeof *d);
     if (!d)
         return fail(ENOMEM);
-    *d = (Description){1, handle, flags & (O_ACCMODE | O_APPEND | O_NONBLOCK), backend, pipe};
+    *d = (Description){1, handle, flags & (O_ACCMODE | O_APPEND | O_NONBLOCK), backend, pipe, NULL};
     *slot = (UserFd){d, (flags & _FNOINHERIT) ? FD_CLOEXEC : 0};
     return 0;
 }
@@ -66,6 +67,7 @@ static int drop(UserFd *slot) {
             free(q);
     } else if (d->handle >= 3)
         rc = d->backend->Close(d->handle);
+    if (d->socket) free(d->socket);
     free(d);
     return rc;
 }
@@ -116,6 +118,19 @@ void FdCloseAll(UserFd *table, int execOnly) {
     for (int i = 0; i < OS_FD_LIMIT; ++i)
         if (table[i].file && (!execOnly || (table[i].flags & FD_CLOEXEC)))
             drop(table + i);
+}
+
+int FdUnixPair(UserFd *table,const void *request,size_t length,UnixSink sink) {
+    int fd=vacant(table,0);
+    if (fd<0) return -1;
+    UnixStream *socket=UnixPair(request,length,sink);
+    if (!socket) return -1;
+    if (install(table+fd,-1,O_RDWR|_FNOINHERIT,NULL,NULL)) {
+        free(socket);
+        return -1;
+    }
+    table[fd].file->socket=socket;
+    return fd;
 }
 
 static int makePipe(UserFd *table, void *out) {
@@ -253,7 +268,7 @@ intptr_t FdCall(const OsApi *api, UserFd *table, uintptr_t op, uintptr_t a, uint
             return d->backend->Fstat(h, (void *)b);
         if (node) return DevStat(node,(struct stat *)b);
         memset((void *)b, 0, sizeof(struct stat));
-        ((struct stat *)b)->st_mode = d->pipe ? S_IFIFO : S_IFCHR;
+        ((struct stat *)b)->st_mode = d->socket ? S_IFSOCK : d->pipe ? S_IFIFO : S_IFCHR;
         return 0;
     case SYS_SEEK:
         return h < 3 ? fail(ESPIPE) : d->backend->Seek(h, (off_t)b, c);
@@ -268,6 +283,8 @@ intptr_t FdCall(const OsApi *api, UserFd *table, uintptr_t op, uintptr_t a, uint
             return fail(EBADF);
         if (!c)
             return 0;
+        if (d->socket)
+            return writing ? UnixWrite(d->socket,(void *)b,c) : UnixRead(d->socket,(void *)b,c);
         if (d->pipe)
             return pipeIO(d, (void *)b, c, writing);
         if (node>=DEV_NULL) {
@@ -347,6 +364,7 @@ short FdPoll(UserFd *table,int fd,short events) {
     if (fd>=OS_FD_LIMIT || !table[fd].file) return POLLNVAL;
     Description *d=table[fd].file;
     int in=events&(POLLIN|POLLRDNORM),out=events&(POLLOUT|POLLWRNORM);
+    if (d->socket) return UnixPoll(d->socket,in,out);
     Pipe *q=d->pipe;
     if (q) {
         if ((d->flags&O_ACCMODE)==O_RDONLY)

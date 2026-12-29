@@ -647,6 +647,12 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
         p->error = EPERM;
         return -1;
     }
+    if (op==SYS_TLS_SOCKETPAIR) {
+        // Only the isolated HTTPS child may attach to the active exchange.
+        if (api->Spawn || !f || f->Open!=TlsOpen) return jobError(p,EPERM);
+        if (a!=OS_AF_UNIX || b!=OS_SOCK_STREAM || c) return jobError(p,EINVAL);
+        return TlsSocketPair(p->files);
+    }
     if (!api->Spawn && op >= SYS_GETCWD && op!=SYS_EXIT_GROUP) {
         p->error = EPERM;
         return -1;

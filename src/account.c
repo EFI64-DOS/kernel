@@ -5,10 +5,7 @@
 #include "dev.h"
 #undef _MSC_VER
 #include "port_shadow.h"
-#include <mbedtls/sha256.h>
-#include <mbedtls/pkcs5.h>
-#include <mbedtls/platform_util.h>
-#include <mbedtls/constant_time.h>
+#include "offline_hash.h"
 #include "clock.h"
 #include <stdio.h>
 #include <errno.h>
@@ -30,9 +27,12 @@ static int digest(char out[65],const char *salt,const char *password) {
     if (!n || n+m>sizeof data) return EINVAL;
     memcpy(data,salt,n);
     memcpy(data+n,password,m);
-    int rc=mbedtls_sha256(data,n+m,result,0);
-    mbedtls_platform_zeroize(data,sizeof data);
-    if (rc) return EIO;
+    struct sha256 h;
+    sha256_init(&h);
+    sha256_update(&h,data,n+m);
+    sha256_sum(&h,result);
+    SecureClear(&h,sizeof h);
+    SecureClear(data,sizeof data);
     hex(out,result,sizeof result);
     return 0;
 }
@@ -98,12 +98,16 @@ static int convert(Accounts *db) {
 
 static int derive(char out[65],const char *salt,const char *password) {
     unsigned char hash[32];
-    int rc=mbedtls_pkcs5_pbkdf2_hmac_ext(MBEDTLS_MD_SHA256,
-        (const unsigned char *)password,strlen(password),(const unsigned char *)salt,
-        strlen(salt),ROUNDS,sizeof hash,hash);
-    if (!rc) hex(out,hash,sizeof hash);
-    mbedtls_platform_zeroize(hash,sizeof hash);
-    return rc?EIO:0;
+    AccountKey(hash,password,salt,ROUNDS);
+    hex(out,hash,sizeof hash);
+    SecureClear(hash,sizeof hash);
+    return 0;
+}
+
+static int different(const char *a,const char *b,size_t n) {
+    volatile unsigned diff=0;
+    while (n--) diff|=(unsigned char)*a++ ^ (unsigned char)*b++;
+    return diff!=0;
 }
 
 static int verify(const char *stored,const char *password) {
@@ -115,8 +119,8 @@ static int verify(const char *stored,const char *password) {
     if (strlen(stored)!=97 || stored[32]!='$') return EACCES;
     memcpy(salt,stored,32); salt[32]=0;
     int rc=old?digest(check,salt,password):derive(check,salt,password);
-    if (!rc && mbedtls_ct_memcmp(check,stored+33,64)) rc=EACCES;
-    mbedtls_platform_zeroize(check,sizeof check);
+    if (!rc && different(check,stored+33,64)) rc=EACCES;
+    SecureClear(check,sizeof check);
     return rc;
 }
 
@@ -322,7 +326,7 @@ static int processAccount(unsigned op,OsAccount *a) {
         else rc=load(&db->secrets,"C:/etc/shadow",1);
     }
     if (!rc) rc=update(db,a,op,create,legacy);
-    mbedtls_platform_zeroize(db,sizeof *db);
+    SecureClear(db,sizeof *db);
     free(db);
     return rc;
 }

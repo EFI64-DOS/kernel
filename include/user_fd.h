@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-or-later
 #pragma once
 #include "os_api.h"
+#include "unix_stream.h"
 
 typedef struct {
     struct Description *file;
@@ -8,6 +9,7 @@ typedef struct {
 } UserFd;
 
 int FdIsConsole(UserFd *table,int fd);
+int FdUnixPair(UserFd *,const void *,size_t,UnixSink);
 int FdInit(UserFd *table);
 int FdNewConsole(UserFd *table);
 void FdCopy(UserFd *to, const UserFd *from);
