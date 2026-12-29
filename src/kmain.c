@@ -332,6 +332,7 @@ static int runCommand(char *line, int service) {
                 int rc = RunDosArgv(emuArgc, emuArgv, 1);
                 (void)FsFlushWrites();
                 printf("\n[DOS exited with code %d]\n", rc);
+                return rc;
             } else {
                 printf("Usage: dos <program.com> [args...]\n");
             }
@@ -452,8 +453,8 @@ int KernelShell(const BootInfo *info) {
         memcpy(line,startup->line[i],sizeof line);
         line[sizeof line-1]=0;
         // Disk installation is a boot-menu action, never a shell command.
-        if (!strcasecmp(line, "install")) {
-            RunInstaller(info->RuntimeServices != NULL);
+        if (!strcasecmp(line, "install") || !strcasecmp(line, "install-gui")) {
+            RunInstaller(info->RuntimeServices != NULL, !strcasecmp(line, "install-gui"));
             continue;
         }
         printf("%s\n",line);

@@ -959,6 +959,7 @@ BOOLEAN FsFinishWindows(void) {
 static int systemDisk = -2;
 static UINT32 systemEsp, espLength;
 
+struct Efs *FsSystemEfs(void) { return systemDisk >= 0 && volumeCount ? volumes[0].efs : NULL; }
 int FsSystemDisk(void) { return systemDisk; }
 
 BOOLEAN FsReadEsp(UINT32 sector, UINT32 count, VOID *buffer) {

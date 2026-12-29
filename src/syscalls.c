@@ -1071,8 +1071,8 @@ __attribute__((noinline)) int RunDosProgram(int argc, char **argv) {
     char letter[] = {(char)('A' + currentDrive), 0};
     setenv("EMU2_DEFAULT_DRIVE", letter, 1);
     setenv("EMU2_CWD", dosCwd, 1);
-    // Only shell launches own the display. Nested EXEC helpers share it.
-    ConsoleClear();
+    // DOS stdout shares the shell console unless the guest takes over video.
+    fflush(stdout);
     JitBegin();
     gInEmu2 = TRUE;
     gEmu2ExitCode = 0;
@@ -1083,10 +1083,12 @@ __attribute__((noinline)) int RunDosProgram(int argc, char **argv) {
     } else {
         rc = gEmu2ExitCode;
     }
+    fflush(stdout);
+    int restoreDisplay = Emu2UsesDisplay();
     Emu2Reset();
     BOOLEAN saved = FsFinishWindows();
     if (saved) JitFinish();
-    ConsoleClear();
+    if (restoreDisplay) ConsoleClear();
     if (!saved) {
         printf("OSR2 disk write failed\n");
         rc = 1;
