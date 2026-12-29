@@ -9,6 +9,7 @@ typedef struct {
     struct LinkMap *modules;
     int linking;
 } AddressSpace;
+size_t LinkSharedBytes(void);
 int LinkStartup(AddressSpace *, void *image, size_t initialized, const void *table, size_t length);
 intptr_t LinkOpen(AddressSpace *, const char *, unsigned);
 intptr_t LinkSymbol(AddressSpace *, uintptr_t, const char *);

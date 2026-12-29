@@ -107,10 +107,10 @@ int VmmMapPage(uint64_t root, uint64_t va, uint64_t pa, uint64_t flags) {
 
 // The library cache owns a separate reference. A later mprotect to RW
 // therefore breaks sharing through the usual managed-page CoW path.
-int VmmMapCode(uint64_t root,uint64_t va,uintptr_t frame) {
-    if (!VmmMapPage(root,va,frame,VM_USER)) return 0;
+int VmmMapLibrary(uint64_t root,uint64_t va,uintptr_t frame,int data) {
+    if (!VmmMapPage(root,va,frame,VM_USER | (data ? VM_NX : 0))) return 0;
     PmmRetain(frame);
-    *leaf(root,va,0)|=MANAGED;
+    *leaf(root,va,0)|=MANAGED | (data ? PTE_COW : 0);
     return 1;
 }
 

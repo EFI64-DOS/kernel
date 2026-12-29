@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-or-later
 #include "proc.h"
+#include "mapping.h"
 #include "clock.h"
 #include "disk_controller.h"
 #include "fs.h"
@@ -100,8 +101,9 @@ int ProcRead(const char *full,char buf[PROC_BUFSIZE]) {
             HeapUsage(&total,&available);
             UINT64 hits,misses;
             DiskCacheStats(&hits,&misses);
-            return snprintf(buf,PROC_BUFSIZE,"MemTotal: %u kB\nMemFree: %u kB\nCacheHits: %llu\nCacheMisses: %llu\n",
-                (unsigned)(total/1024),(unsigned)(available/1024),(unsigned long long)hits,(unsigned long long)misses);
+            return snprintf(buf,PROC_BUFSIZE,"MemTotal: %u kB\nMemFree: %u kB\nCacheHits: %llu\nCacheMisses: %llu\nLibShared: %llu kB\n",
+                (unsigned)(total/1024),(unsigned)(available/1024),(unsigned long long)hits,
+                (unsigned long long)misses,(unsigned long long)(LinkSharedBytes()/1024));
         }
         if (!strcmp(leaf,"uptime")) {
             struct timespec now;

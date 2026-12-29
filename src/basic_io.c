@@ -72,21 +72,9 @@ static void UpdateDosDisplayScale(void) {
     gDosTextOriginY = gFbHeight > textH ? (gFbHeight - textH) / 2 : 0;
 }
 
-void ConsoleClear(void) {
-    ConsoleResetAnsi();
-    if (textScreen) {
-        memset(textScreen->cells,0,sizeof textScreen->cells);
-        textScreen->sequence++;
-    }
-    if (gFbBase)
-        memset(gFbBase, 0, (UINTN)gFbStride * gFbHeight * sizeof(*gFbBase));
-    gCursorX = gCursorY = 0;
-}
-
 void ConsoleInit(const BootInfo *Info) {
     if (!Info || Info->Magic != BOOTINFO_MAGIC) return;
 
-    ConsoleResetAnsi();
     gFbBase   = (UINT32 *)(UINTN)Info->Framebuffer.BaseAddress;
     gFbStride = Info->Framebuffer.PixelsPerScanLine;
     gFbWidth  = Info->Framebuffer.Width;
@@ -224,6 +212,9 @@ static struct {
     UINT32 params[16], index, savedX, savedY;
     UINT8 fg, bg;
     BOOLEAN privateMode, bright, reverse, wrap, visible;
+    // Keep the saved pixels with the terminal when switching virtual screens.
+    BOOLEAN drawn;
+    UINT32 under[2][FONT_W];
 } ansi;
 
 // User video mappings stay attached to a terminal's page-aligned buffer.
@@ -251,6 +242,7 @@ int ConsoleAllocate(unsigned tty) {
     if (!s->pixels) return 0;
     s->fg = 0xaaaaaa;
     s->parser.fg = 7;
+    s->parser.visible = TRUE;
     if (!tty) memcpy(s->pixels,gFbBase,length);
     return 1;
 }
@@ -296,21 +288,45 @@ int ConsoleDamage(unsigned x,unsigned y,unsigned w,unsigned h) {
     return 1;
 }
 
-// Invert just the bottom two scanlines, so moving the cursor preserves text.
-static void ToggleCursor(void) {
-    if (textScreen || !ansi.visible) return;
-    for (UINT32 y = FONT_H - 2; y < FONT_H; ++y) {
-        UINT32 *line = gFbBase + (gCursorY * FONT_H + y) * gFbStride + gCursorX * FONT_W;
-        for (UINT32 x = 0; x < FONT_W; ++x) line[x] ^= 0xffffff;
+// Visibility is the ANSI preference. A fresh buffer has no painted cursor
+// to remove, and a graphics client can overwrite it between text writes.
+static void PaintCursor(BOOLEAN show) {
+    if (textScreen || !gFbBase || gCursorX>=gCols || gCursorY>=gRows) return;
+    if (show==ansi.drawn || (show && !ansi.visible)) return;
+    for (UINT32 y=0; y<2; ++y) {
+        UINT32 *line=gFbBase+((gCursorY+1)*FONT_H-2+y)*gFbStride+gCursorX*FONT_W;
+        for (UINT32 x=0; x<FONT_W; ++x) {
+            if (show) {
+                ansi.under[y][x]=line[x];
+                line[x]^=0xffffff;
+            } else if (line[x]==(ansi.under[y][x]^0xffffff)) {
+                line[x]=ansi.under[y][x];
+            }
+        }
     }
+    ansi.drawn=show;
 }
 
 void ConsoleResetAnsi(void) {
-    ToggleCursor();
+    PaintCursor(FALSE);
     memset(&ansi, 0, sizeof(ansi));
     ansi.fg = 7;
+    ansi.visible = TRUE;
     gFgColor = 0xaaaaaa;
     gBgColor = 0;
+    PaintCursor(TRUE);
+}
+
+void ConsoleClear(void) {
+    PaintCursor(FALSE);
+    if (textScreen) {
+        memset(textScreen->cells,0,sizeof textScreen->cells);
+        textScreen->sequence++;
+    }
+    if (gFbBase)
+        memset(gFbBase, 0, (UINTN)gFbStride * gFbHeight * sizeof(*gFbBase));
+    gCursorX = gCursorY = 0;
+    ConsoleResetAnsi();
 }
 
 static UINT32 ConsoleColor(UINT8 index) {
@@ -477,9 +493,9 @@ static void ConsoleByte(CHAR8 ch) {
 void ConsoleWrite(const char *text, UINTN length) {
     if ((!textScreen && !gFbBase) || !gCols || !gRows) return;
     if (textScreen) textScreen->sequence++;
-    ToggleCursor();
+    PaintCursor(FALSE);
     for (UINTN i = 0; i < length; ++i) ConsoleByte((CHAR8)text[i]);
-    ToggleCursor();
+    PaintCursor(TRUE);
 }
 
 void PutChar(CHAR8 ch) {

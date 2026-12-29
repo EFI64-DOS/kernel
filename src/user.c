@@ -1020,18 +1020,23 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
         unsigned char ch;
         return heldIO(p,SYS_READ,0,(uintptr_t)&ch,1) == 1 ? ch : -1;
     }
-    case SYS_ALLOC:
-        // The process owns one contiguous sbrk arena.
-        if (p->mm->heapSize || !a || a > (32u << 20))
-            return 0;
-        for (size_t i=0;i<a;i+=4096) {
+    case SYS_ALLOC: {
+        // Legacy one-argument callers create the arena as before. Passing its base asks for
+        // a larger total capacity. Never move or discard live allocations.
+        size_t old=p->mm->heapSize;
+        if (!a || a>(32u<<20) || (old && b!=HEAP)) return 0;
+        for (size_t i=old;i<a;i+=4096) {
             if (!VmmPrivate(p->root,HEAP+i,NULL,RW)) {
-                releaseHeap(p);
+                while (i>old) {
+                    i-=4096;
+                    VmmUnmapPage(p->root,HEAP+i);
+                }
                 return 0;
             }
-            p->mm->heapSize=i+4096;
         }
+        if (a>old) p->mm->heapSize=PAGE_ROUND(a);
         return HEAP;
+    }
     case SYS_FREE:
         if (memoryBusy(p,HEAP,p->mm->heapSize)) return jobError(p,EBUSY);
         if (a != HEAP || !p->mm->heapSize)

@@ -18,13 +18,17 @@
 #define LIB_HIGH (USER_BASE + (240ull<<20))
 #define GLOBAL_HANDLE 1
 enum { LAZY=1, NOW=2, NOLOAD=4, GLOBAL=256, NODELETE=4096 };
-typedef struct {
-    unsigned refs, mask;
+// Export tables are immutable and contain RVAs. Reuse an exact match
+// across independently launched processes, even at different load bases.
+typedef struct Symbols {
+    struct Symbols *next;
+    unsigned refs, mask, count;
     unsigned *slots;
     EdosExport list[];
 } Symbols;
+static Symbols *symbolList;
 
-// Cache only live RX segments. Compare all relocated bytes before sharing,
+// Cache only live library pages. Compare all relocated bytes before sharing,
 // including any PC-relative imports. Replacing a file cannot reuse stale text.
 typedef struct Code {
     struct Code *next;
@@ -32,6 +36,20 @@ typedef struct Code {
     uintptr_t frames[];
 } Code;
 static Code *codeList;
+
+// Count redundant mappings avoided, excluding each cache reference and
+// the first process mapping. A private copy stops contributing on write.
+size_t LinkSharedBytes(void) {
+    size_t pages=0;
+    for (Code *c=codeList;c;c=c->next) {
+        if (c->refs<2) continue;
+        for (unsigned i=0;i<c->pages;i++) {
+            unsigned refs=PmmRefs(c->frames[i]);
+            if (refs>2) pages+=refs-2;
+        }
+    }
+    return pages*4096;
+}
 
 static Code *retainCode(const uint8_t *image,unsigned pages) {
     for (Code *c=codeList;c;c=c->next) {
@@ -70,7 +88,10 @@ static void releaseCode(Code *c) {
 }
 
 typedef struct {
-    char path[256];
+    struct ModuleName {
+        unsigned refs;
+        char text[256];
+    } *name;
     uintptr_t base;
     size_t size, mapped;
     Symbols *symbols;
@@ -85,7 +106,11 @@ typedef struct LinkMap {
 } LinkMap;
 
 static void drop(Symbols *s) {
-    if (s && !--s->refs) free(s);
+    if (!s || --s->refs) return;
+    Symbols **link=&symbolList;
+    while (*link!=s) link=&(*link)->next;
+    *link=s->next;
+    free(s);
 }
 
 static LinkMap *registry(AddressSpace *mm) {
@@ -104,18 +129,24 @@ int LinkCopy(AddressSpace *dst,AddressSpace *src) {
     *map=*src->modules;
     if (map->main) map->main->refs++;
     for (int i=0;i<MAX_LIBS;i++) {
+        if (map->slot[i].name) map->slot[i].name->refs++;
         if (map->slot[i].symbols) map->slot[i].symbols->refs++;
         if (map->slot[i].code) map->slot[i].code->refs++;
     }
     return 1;
 }
 
+static void releaseModule(Module *m) {
+    if (m->name && !--m->name->refs) free(m->name);
+    drop(m->symbols);
+    releaseCode(m->code);
+}
+
 void LinkRelease(AddressSpace *mm) {
     LinkMap *map=mm->modules;
     if (!map) return;
     for (int i=0;i<MAX_LIBS;i++) {
-        drop(map->slot[i].symbols);
-        releaseCode(map->slot[i].code);
+        releaseModule(&map->slot[i]);
     }
     drop(map->main);
     free(map);
@@ -142,11 +173,10 @@ static void collect(AddressSpace *mm) {
     keep=closure(map,keep);
     for (int i=0;i<MAX_LIBS;i++) {
         Module *m=map->slot+i;
-        if (!m->path[0] || (keep&(1u<<i))) continue;
+        if (!m->name || (keep&(1u<<i))) continue;
         for (size_t j=0;j<m->mapped;j+=4096) VmmUnmapPage(mm->root,m->base+j);
         mm->bytes-=m->mapped;
-        drop(m->symbols);
-        releaseCode(m->code);
+        releaseModule(m);
         memset(m,0,sizeof *m);
     }
 }
@@ -175,6 +205,13 @@ static int parse(const EdosDynamic *d,size_t bytes,size_t span,Symbols **out) {
         if (!e[i].name[0] || !memchr(e[i].name,0,sizeof e[i].name) ||
             e[i].rva>=span) return ENOEXEC;
     if (d->exports) {
+        for (Symbols *s=symbolList;s;s=s->next) {
+            if (s->count==d->exports && !memcmp(s->list,e,d->exports*sizeof *e)) {
+                s->refs++;
+                *out=s;
+                return 0;
+            }
+        }
         unsigned capacity=2;
         while (capacity<2*d->exports) capacity*=2;
         Symbols *s=HeapTryAlloc(sizeof *s+d->exports*sizeof *e+capacity*sizeof(unsigned));
@@ -192,6 +229,9 @@ static int parse(const EdosDynamic *d,size_t bytes,size_t span,Symbols **out) {
             }
             s->slots[i]=j+1;
         }
+        s->count=d->exports;
+        s->next=symbolList;
+        symbolList=s;
         *out=s;
     }
     return 0;
@@ -272,12 +312,15 @@ static int mapLibrary(AddressSpace *mm,Module *m,const EdosExecHeader *h,size_t 
     }
     err=bindImage(mm,d,image,h->file_size,m->base,&m->deps);
     if (err) goto out;
-    m->code=retainCode(image,h->reserved/4096);
+    // Share the initialized template for small libraries as well as text.
+    // Limit retained backing pages for large, mostly writable modules.
+    size_t cached=m->size-h->reserved <= 16*4096 ? m->size : h->reserved;
+    m->code=retainCode(image,cached/4096);
     if (!m->code) { err=ENOMEM; goto out; }
     while (m->mapped<m->size) {
         size_t off=m->mapped;
-        int ok=off<h->reserved
-            ? VmmMapCode(mm->root,m->base+off,m->code->frames[off/4096])
+        int ok=off<cached
+            ? VmmMapLibrary(mm->root,m->base+off,m->code->frames[off/4096],off>=h->reserved)
             : VmmPrivate(mm->root,m->base+off,image+off,VM_USER|VM_WRITE|VM_NX);
         if (!ok) { err=ENOMEM; break; }
         m->mapped+=4096;
@@ -299,8 +342,8 @@ static int load(AddressSpace *mm,const char *name,int noLoad,unsigned *index) {
     int slot=-1;
     for (int i=0;i<MAX_LIBS;i++) {
         Module *m=map->slot+i;
-        if (!m->path[0]) { if (slot<0) slot=i; continue; }
-        if (!strcasecmp(m->path,path)) {
+        if (!m->name) { if (slot<0) slot=i; continue; }
+        if (!strcasecmp(m->name->text,path)) {
             if (m->loading) return ELOOP;
             *index=i;
             return 0;
@@ -316,7 +359,10 @@ static int load(AddressSpace *mm,const char *name,int noLoad,unsigned *index) {
     void *raw=HeapTryAlloc(f.FileSize);
     if (!raw) return ENOMEM;
     Module *m=map->slot+slot;
-    strcpy(m->path,path);
+    m->name=HeapTryAlloc(sizeof *m->name);
+    if (!m->name) { free(raw); return ENOMEM; }
+    m->name->refs=1;
+    strcpy(m->name->text,path);
     m->loading=1;
     err=FsReadFile(&f,raw,f.FileSize)==f.FileSize ? mapLibrary(mm,m,raw,f.FileSize) : EIO;
     free(raw);
