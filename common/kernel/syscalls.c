@@ -1,3 +1,5 @@
+#include <asm/context.h>
+#include <asm/cpu.h>
 #include "proc.h"
 #include "dev.h"
 #include <strings.h>
@@ -348,29 +350,6 @@ void *realloc(void *ptr, size_t size) {
 
 void *HeapTryRealloc(void *ptr, size_t size) {
     return resizeBlock(ptr,size,HeapTryAlloc);
-}
-
-// ==========================================
-// Override Newlib's SysV-ABI x86_64 assembly memcpy/memset/memmove/memcmp
-// with native Microsoft x64 ABI C implementations!
-// ==========================================
-void *memcpy(void *dst, const void *src, size_t n) {
-    void *result = dst;
-    size_t words = n / 8;
-    __asm__ volatile("cld; rep movsq" : "+D"(dst), "+S"(src), "+c"(words) :: "memory");
-    n &= 7;
-    __asm__ volatile("rep movsb" : "+D"(dst), "+S"(src), "+c"(n) :: "memory");
-    return result;
-}
-
-void *memset(void *dst, int c, size_t n) {
-    void *result = dst;
-    size_t words = n / 8;
-    uint64_t value = (uint8_t)c * 0x0101010101010101ULL;
-    __asm__ volatile("cld; rep stosq" : "+D"(dst), "+c"(words) : "a"(value) : "memory");
-    n &= 7;
-    __asm__ volatile("rep stosb" : "+D"(dst), "+c"(n) : "a"(value) : "memory");
-    return result;
 }
 
 void *memmove(void *dst, const void *src, size_t n) {
@@ -1057,13 +1036,6 @@ int isatty(int file) {
     return 0;
 }
 
-typedef struct {
-    uint64_t rbx, rbp, rdi, rsi, r12, r13, r14, r15, rsp, rip;
-} Emu2JmpBuf;
-
-extern int Emu2SetJmp(Emu2JmpBuf *env);
-extern __attribute__((noreturn)) void Emu2LongJmp(Emu2JmpBuf *env, int val);
-
 static Emu2JmpBuf gEmu2ExitEnv;
 static int        gEmu2ExitCode = 0;
 volatile int gEmu2ShouldExit = 0;
@@ -1076,9 +1048,7 @@ void _exit(int status) {
     }
 
     kprintf("\n[KERNEL] Exited with code %d. System halted.\n", status);
-    while (1) {
-        __asm__ __volatile__("cli; hlt");
-    }
+    ArchHalt();
 }
 
 void exit(int status) {

@@ -1,6 +1,6 @@
 # EFI64-DOS Native kernel
 
-The x86-64 kernel provides [startup and shell services](src/kmain.c), [EDOS loader](src/edos.c), [PE compatibility loader](src/exec.c), storage, keyboard and console. The sibling `drivers` repository supplies storage, serial, input and framebuffer drivers. Boot handoff definitions live in the [shared repository](https://github.com/EFI64-DOS/shared).
+The x86-64 kernel provides [startup and shell services](common/init/kmain.c), [EDOS loader](common/fs/edos.c), [PE compatibility loader](common/fs/exec.c), storage, keyboard and console. The sibling `drivers` repository supplies storage, serial, input and framebuffer drivers. Boot handoff definitions live in the [shared repository](https://github.com/EFI64-DOS/shared).
 
 The kernel mounts FAT and [EFS](https://github.com/EFI64-DOS/efs) volumes on DOS drive letters. It probes raw disks, MBR partitions and GPT entries. EFS uses 4096-byte blocks and the existing 512-byte disk callbacks. Rebuild `bootdisk` or `bootiso` after changing `KERNEL.EXE`. See the [shell examples](https://github.com/EFI64-DOS/system#boot-volumes-and-file-commands).
 
@@ -19,12 +19,45 @@ for shell configuration.
 
 The sibling [lwIP port](https://github.com/EFI64-DOS/lwip) handles DHCP, DNS
 and IPv4. Run `ntp pool.ntp.org` to use DHCP, resolve the hostname
-and synchronize. Kernel callers can use [NtpQueryHost](include/ntp.h) for a
+and synchronize. Kernel callers can use [NtpQueryHost](common/include/ntp.h) for a
 UTC sample or `NtpQuery` for explicit IPv4 settings. Both return zero on
 success or a negative errno and leave the clock unchanged. Serialize access
 to the stack and poll it from one cooperative context. The shell applies a successful sample with `ClockSetRealtime`.
 `ClockHasTimeSample()` records whether a sample has been applied since boot.
 It makes no guarantee about the age or authenticity of the sample.
+
+## Source layout
+
+| Directory | Responsibility |
+| --- | --- |
+| [arch/x86_64/kernel](arch/x86_64/kernel) | Boot entry, interrupts, context switching, user entry, signal frames, timer and hardware entropy |
+| [arch/x86_64/mm](arch/x86_64/mm) | Page tables, address-space switching and copy-on-write |
+| [arch/x86_64/lib](arch/x86_64/lib) | Machine-specific memory routines |
+| [arch/x86_64/include/asm](arch/x86_64/include/asm) | CPU operations, context and page layout, timer and user ABI |
+| [common/include](common/include) | Shared kernel headers and freestanding system headers |
+| [common/init](common/init) | Kernel startup and shell services |
+| [common/kernel](common/kernel) | Processes, system calls, terminals, scheduling and timekeeping |
+| [common/mm](common/mm) | Physical frame allocation and reference counting |
+| [common/fs](common/fs) | Filesystems, file descriptors and executable loaders |
+| [common/net](common/net) | Network time and local sockets |
+| [common/security](common/security) | Credentials, authentication and password hashing |
+| [common/lib](common/lib) | Optional C++ runtime source |
+
+CMake selects `arch/${KERNEL_ARCH}` using the toolchain's
+`CMAKE_SYSTEM_PROCESSOR` by default. Set `-DKERNEL_ARCH=x86_64` to select
+the current backend explicitly. Unsupported targets fail at configuration.
+Use separate build directories for different toolchains.
+
+Shared code includes backend headers as `<asm/...>`. To add a backend,
+create `arch/<target>/CMakeLists.txt`, register its sources on `KERNEL.EXE`
+and expose its include tree and CPU flags through `kernel_platform`.
+Implement the operations declared by the architecture headers, the VMM
+interface and the startup, exception and user transition entry points.
+Keep the shared source list in [common/CMakeLists.txt](common/CMakeLists.txt).
+
+Only x86-64 boots today. Another architecture also needs a matching boot
+handoff, system toolchain, runtime ABI and compatible drivers. The shared
+code currently assumes 64-bit addresses and 4 KiB pages.
 
 ## Workspace build
 
@@ -42,36 +75,36 @@ Original EFI64-DOS contributions use [GPL-2.0-only OR GPL-3.0-or-later](LICENSE)
 
 [SIL Open Font License 1.1](licenses/OFL-Terminus.txt)
 
-The separately licensed data in `include/console_glyphs.h` is an ASCII bitmap subset derived from Terminus Font. The data credits Dimitar Toshkov Zhekov (2020). The bundled OFL notice includes earlier copyright and reserved name notices. The original font name identifies its source.
+The separately licensed data in `common/include/console_glyphs.h` is an ASCII bitmap subset derived from Terminus Font. The data credits Dimitar Toshkov Zhekov (2020). The bundled OFL notice includes earlier copyright and reserved name notices. The original font name identifies its source.
 
 ## Native process isolation
 
 1. **Address spaces.** The BIOS handoff identity-maps the first 4 GiB with
-   2 MiB pages. UEFI retains firmware mappings. [vmm.c](src/vmm.c) uses the
+   2 MiB pages. UEFI retains firmware mappings. [vmm.c](arch/x86_64/mm/vmm.c) uses the
    identity-mapped BootInfo heap for zeroed, aligned pages. Each process
    copies the boot PML4 with U/S cleared and shares its supervisor subtrees.
    PML4 slot 128 must be unused. The image starts at `0x0000400000400000`,
    4 MiB into that slot, keeping the low kernel, PCI mappings and heap intact.
    There is no higher-half physical alias. A low supervisor access and a
    missing high address produce different page-fault codes.
-2. **Privilege transitions.** [user_cpu.c](src/user_cpu.c) installs the GDT
+2. **Privilege transitions.** [user_cpu.c](arch/x86_64/kernel/user_cpu.c) installs the GDT
    before the IDT, loads the TSS and programs the SYSCALL MSRs. IRETQ enters
    CS 0x23 and SS 0x1b. The MS x64 entry receives argc, argv and a private
    OsApi table. Its PE compatibility functions point at user RX stubs.
-   [user_entry.S](src/user_entry.S) switches to the supervisor stack before
+   [user_entry.S](arch/x86_64/kernel/user_entry.S) switches to the supervisor stack before
    enabling interrupts. RAX carries the operation and result. R10, RDX and R8
    carry up to three arguments. RCX and R11 are clobbered. The dispatcher
    checks the complete user range, direction, bounded strings and descriptor
    ownership. SYSRETQ uses sanitized flags and checks both return addresses.
 3. **Lifetime.** Shell launches and synchronous Spawn borrow the caller's
    thread. Fork creates a private kernel stack and page tables. Managed user
-   frames share references in [pmm.c](src/pmm.c). Private writable leaves become
+   frames share references in [pmm.c](common/mm/pmm.c). Private writable leaves become
    read-only CoW entries in both trees. A write fault or a kernel copy to a
    user buffer resolves sharing one page at a time. Read-only executable
    pages stay read-only and the terminal framebuffer stays shared.
    Exec prepares the replacement while the calling address space is active
    and releases the old image after returning to the supervisor stack.
-   [thread.c](src/thread.c) binds the address space and a private RSP0 for each invocation,
+   [thread.c](common/kernel/sched/thread.c) binds the address space and a private RSP0 for each invocation,
    including a nested spawn. Kernel workers use the boot root. A switch
    reloads CR3 only if the physical root changes. A user exception returns
    through the saved supervisor continuation with status 128 plus vector.
@@ -88,7 +121,7 @@ no writable code and DIR64 relocations if rebased. Native apps still share
 the filesystem. Each Ring 3 thread gets two 250 Hz PIT ticks (8 ms) per slice. Kernel code
 still yields cooperatively. There are no CPU quotas.
 
-[Virtual terminals](src/tty.c) start on demand with Ctrl-Alt-F1 through
+[Virtual terminals](common/kernel/tty.c) start on demand with Ctrl-Alt-F1 through
 Ctrl-Alt-F12. Each owns a framebuffer, keyboard state and foreground
 process group. Threads inherit a terminal and a copy of the working
 directory unless CLONE_FS shares it. A terminal switch changes the display and keyboard focus while
@@ -97,7 +130,7 @@ The emulator and installer remain kernel components. Java runs in userland as `/
 
 ## Devices and drive aliases
 
-[dev.c](src/dev.c) resolves virtual character devices for native programs.
+[dev.c](common/fs/dev/dev.c) resolves virtual character devices for native programs.
 The descriptor layer handles I/O, duplicates and per-terminal routing.
 The path resolver translates `/mnt/D` through `/mnt/Z` for mounted drives
 after normalizing relative components. Native volume queries use the
@@ -106,7 +139,7 @@ See [device files](https://github.com/EFI64-DOS/system/blob/main/NATIVE_C.md#dev
 
 ## Process monitoring
 
-[proc.c](src/proc.c) serves snapshots of native processes across all
+[proc.c](common/fs/proc/proc.c) serves snapshots of native processes across all
 virtual terminals. Process records are copied without switching CR3.
 The PIT samples Ring 3 execution and runnable counts at 250 Hz. The
 load averages use one-second exponential updates. See the

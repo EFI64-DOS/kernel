@@ -6,8 +6,8 @@
 #define USER_IMAGE (USER_BASE + 0x400000)
 typedef struct UserProcess UserProcess;
 typedef struct {
-    uint64_t pml4_phys;
-    uintptr_t rsp0;
+    uint64_t root;
+    uintptr_t kernelStack;
     UserProcess *process;
 } ThreadSpace;
 int UserStartInit(void);

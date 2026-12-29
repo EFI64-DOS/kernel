@@ -1,6 +1,7 @@
 #ifndef FREESTANDING_SYS_UTSNAME_H
 #define FREESTANDING_SYS_UTSNAME_H
 
+#include <asm/cpu.h>
 #include <string.h>
 
 struct utsname {
@@ -17,7 +18,7 @@ static inline int uname(struct utsname *buf) {
     strcpy(buf->nodename, "efi64dos");
     strcpy(buf->release, "1.0");
     strcpy(buf->version, "1.0");
-    strcpy(buf->machine, "x86_64");
+    strcpy(buf->machine, ARCH_MACHINE);
     return 0;
 }
 

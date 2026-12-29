@@ -1,3 +1,4 @@
+#include <asm/cpu.h>
 #include "ip_stack.h"
 #include "proc.h"
 #include "net.h"
@@ -265,7 +266,7 @@ static int runCommand(char *line, int service) {
         } else if (!strncasecmp(line, "echo", 4) && (!line[4] || line[4] == ' ' || line[4] == '\t')) {
             printf("%s\n", line[4] ? line + 5 : "");
         } else if (!strcasecmp(line, "ver")) {
-            printf("EFI64-DOS Version 0.1 (x86_64 Native)\n");
+            printf("EFI64-DOS Version 0.1 (" ARCH_MACHINE " Native)\n");
         } else if (!strcasecmp(line, "dhcp")) {
             IpCommand(NULL);
         } else if (!strncasecmp(line, "dns ", 4)) {
@@ -412,7 +413,7 @@ static _Noreturn void shellPanic(const char *reason) {
     FsSerialPrintf("Kernel panic: /bin/sh.exe %s\n",reason);
     printf("\nKernel panic: /bin/sh.exe %s\n",reason);
     fflush(stdout);
-    for (;;) __asm__ volatile("cli; hlt");
+    ArchHalt();
 }
 
 int KernelShell(const BootInfo *info) {
@@ -468,5 +469,5 @@ int KernelShell(const BootInfo *info) {
     int rc=UserStartInit();
     FsSerialPrintf("Kernel panic: runit failed or exited (%d)\n",rc);
     printf("Kernel panic: /bin/RUNIT.EXE failed or exited (%d)\n",rc);
-    for (;;) __asm__ volatile("cli; hlt");
+    ArchHalt();
 }

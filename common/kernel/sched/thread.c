@@ -1,3 +1,5 @@
+#include <asm/context.h>
+#include <asm/cpu.h>
 #include "user.h"
 #include "thread.h"
 #include "heap.h"
@@ -17,9 +19,9 @@ typedef struct {
     ThreadSpace space;
     unsigned tty, sliceTicks;
     ThreadState state;
-    uint64_t   *rsp;
+    uint64_t   *sp;
     uint8_t    *stackBase;
-    uint64_t   *interruptedRsp;
+    uint64_t   *interruptedSp;
     void      (*callback)(void);
 } KThread;
 
@@ -34,17 +36,14 @@ static void reapStack(void) {
     free(stack);
 }
 
-extern void SwitchContext(uint64_t **oldRsp, uint64_t *newRsp);
-
 int ThreadCurrentId(void) {
     return gCurrentThread;
 }
 
-extern void ThreadStart(void);
 static void InterruptWorker(void *arg);
 
 void ThreadTrampoline(ThreadEntryFn fn, void *arg) {
-    if (fn != InterruptWorker) __asm__ volatile("sti" ::: "memory");
+    if (fn != InterruptWorker) ArchIrqEnable();
     reapStack();
     fn(arg);
     FsThreadDrop(gCurrentThread);
@@ -59,8 +58,7 @@ void ThreadTrampoline(ThreadEntryFn fn, void *arg) {
 void ThreadInit(void) {
     memset(gThreads, 0, sizeof(gThreads));
     // Thread 0 is the currently executing kernel main/shell thread
-    uintptr_t sp;
-    __asm__ volatile("mov %%rsp,%0":"=r"(sp));
+    uintptr_t sp = ArchStackPointer();
     gThreads[0].space = (ThreadSpace){VmmKernelRoot(), sp & ~15ull, NULL};
     UserActivate(gThreads[0].space);
     gThreads[0].state = THREAD_RUNNING;
@@ -85,29 +83,12 @@ static int CreateThread(ThreadEntryFn entry, void *arg, size_t stackSize, void (
 
     if (callback) arg = &gThreads[slot];
 
-    // ThreadStart calls C with a 16-byte aligned stack and shadow space.
-    uint64_t *sp = (uint64_t *)((((uintptr_t)(stack + stackSize)) & ~(uintptr_t)15) - 32);
-
-    // Build initial stack frame matching SwitchContext's pop order:
-    *(--sp) = (uint64_t)(uintptr_t)ThreadStart; // Return address for `ret`
-    *(--sp) = 0;                                     // rbx
-    *(--sp) = 0;                                     // rbp
-    *(--sp) = 0;                                     // rdi
-    *(--sp) = 0;                                     // rsi
-    *(--sp) = (uint64_t)(uintptr_t)entry;            // r12 -> ThreadStart passes fn
-    *(--sp) = (uint64_t)(uintptr_t)arg;              // r13 -> ThreadStart passes arg
-    *(--sp) = 0;                                     // r14
-    *(--sp) = 0;                                     // r15
-
-    // Initial FXSAVE area plus the 8-byte alignment slot in SwitchContext.
-    sp -= 65;
-    __asm__ volatile("fxsave64 (%0)"::"r"(sp):"memory");
-
+    uint64_t *sp = ArchInitStack(stack + stackSize, entry, arg);
     gThreads[slot].space = (ThreadSpace){VmmKernelRoot(), (uintptr_t)(stack+stackSize)&~15ull, NULL};
     gThreads[slot].tty = TtyCurrent();
     FsThreadInit(slot,gCurrentThread);
     gThreads[slot].stackBase = stack;
-    gThreads[slot].rsp       = sp;
+    gThreads[slot].sp       = sp;
     gThreads[slot].callback  = callback;
     gThreads[slot].state     = callback ? THREAD_PARKED : THREAD_READY;
     return slot;
@@ -133,7 +114,7 @@ static void InterruptWorker(void *arg) {
     KThread *worker = arg;
     for (;;) {
         worker->callback();
-        SwitchContext(&worker->rsp, worker->interruptedRsp);
+        SwitchContext(&worker->sp, worker->interruptedSp);
     }
 }
 
@@ -147,17 +128,16 @@ void ThreadWakeInterruptWorker(int slot) {
     // IRQs are masked here. The parked worker has a kernel-only address
     // space. Restore the interrupted binding before returning through IRET.
     UserActivate(worker->space);
-    SwitchContext(&worker->interruptedRsp, worker->rsp);
+    SwitchContext(&worker->interruptedSp, worker->sp);
     UserActivate(gThreads[gCurrentThread].space);
 }
 
 ThreadSpace ThreadBind(ThreadSpace space) {
-    uint64_t flags;
-    __asm__ volatile("pushfq; popq %0; cli":"=r"(flags)::"memory");
+    uintptr_t flags = ArchIrqSave();
     ThreadSpace old = gThreads[gCurrentThread].space;
     gThreads[gCurrentThread].space = space;
     UserActivate(space);
-    if (flags & 512) __asm__ volatile("sti":::"memory");
+    ArchIrqRestore(flags);
     return old;
 }
 
@@ -198,13 +178,12 @@ void ThreadYield(void) {
         gThreads[prev].state = THREAD_READY;
     }
     gThreads[next].state = THREAD_RUNNING;
-    uint64_t flags;
-    __asm__ volatile("pushfq; popq %0; cli":"=r"(flags)::"memory");
+    uintptr_t flags = ArchIrqSave();
     gCurrentThread = next;
     TtyBind(gThreads[next].tty);
     UserActivate(gThreads[next].space);
     // Publish the new binding and stack atomically to the keyboard worker.
-    SwitchContext(&gThreads[prev].rsp, gThreads[next].rsp);
-    if (flags & 512) __asm__ volatile("sti":::"memory");
+    SwitchContext(&gThreads[prev].sp, gThreads[next].sp);
+    ArchIrqRestore(flags);
     reapStack();
 }

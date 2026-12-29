@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-or-later
+#include <asm/cpu.h>
 #include "proc.h"
 #include "mapping.h"
 #include "clock.h"
@@ -164,18 +165,16 @@ void KlogWrite(const char *text) {
     char stamp[32];
     unsigned ms=ClockUptimeMs();
     snprintf(stamp,sizeof stamp,"[%u.%03u] ",ms/1000,ms%1000);
-    uintptr_t flags;
-    __asm__ volatile("pushfq; popq %0; cli":"=r"(flags)::"memory");
+    uintptr_t flags = ArchIrqSave();
     while (*text) {
         if (startLine) for (char *s=stamp;*s;s++) append(*s);
         append(*text++);
     }
-    if (flags&512) __asm__ volatile("sti":::"memory");
+    ArchIrqRestore(flags);
 }
 
 int KlogSnapshot(char *out) {
-    uintptr_t flags;
-    __asm__ volatile("pushfq; popq %0; cli":"=r"(flags)::"memory");
+    uintptr_t flags = ArchIrqSave();
     unsigned len=used, first=(head+sizeof ring-len)%sizeof ring;
     if (out) {
         unsigned n=sizeof ring-first;
@@ -183,14 +182,13 @@ int KlogSnapshot(char *out) {
         memcpy(out,ring+first,n);
         memcpy(out+n,ring,len-n);
     }
-    if (flags&512) __asm__ volatile("sti":::"memory");
+    ArchIrqRestore(flags);
     return len;
 }
 
 void KlogClear(void) {
-    uintptr_t flags;
-    __asm__ volatile("pushfq; popq %0; cli":"=r"(flags)::"memory");
+    uintptr_t flags = ArchIrqSave();
     used=head=0;
     startLine=1;
-    if (flags&512) __asm__ volatile("sti":::"memory");
+    ArchIrqRestore(flags);
 }

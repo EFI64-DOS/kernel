@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-or-later
-#include <cpuid.h>
+#include <asm/cpu.h>
+#include <asm/timer.h>
 #include <errno.h>
 #include <sys/time.h>
 #include <time.h>
@@ -8,7 +9,6 @@
 #include "clock.h"
 #include "user.h"
 #include "font.h"
-#include "isa_timer.h"
 #include "thread.h"
 
 #define NS_PER_SEC 1000000000ULL
@@ -18,41 +18,16 @@ static uint64_t frequency, origin, lastTicks;
 static uint64_t realtimeBaseNs = DOS_EPOCH * NS_PER_SEC;
 static int hasTimeSample;
 
-static uint64_t cpuFrequency(void) {
-    unsigned a, b, c, d;
-    __cpuid(0, a, b, c, d);
-    if (a >= 0x15) {
-        __cpuid_count(0x15, 0, a, b, c, d);
-        if (a && b && c) return (uint64_t)c * b / a;
-    }
-    // Some virtual machines publish the TSC frequency in kHz.
-    __cpuid(1, a, b, c, d);
-    if (c & (1u << 31)) {
-        __cpuid(0x40000000, a, b, c, d);
-        if (a >= 0x40000010 && a < 0x40000100) {
-            __cpuid(0x40000010, a, b, c, d);
-            return (uint64_t)a * 1000;
-        }
-    }
-    return 0;
-}
-
 void ClockInit(void) {
     // Initialize once before the shell starts its interrupt worker.
-    frequency = cpuFrequency();
-    if (frequency < 1000000 || frequency > 10000000000ULL) frequency = PitCalibrateTsc();
-    if (frequency < 1000000 || frequency > 10000000000ULL) {
-        // Preserve the kernel's old estimate on machines without a usable timer.
-        frequency = NS_PER_SEC;
-        kprintf("Warning: TSC calibration unavailable, using 1 GHz estimate.\n");
-    }
-    origin = ReadTsc();
+    frequency = ArchTimerFrequency();
+    origin = ArchTimerRead();
 }
 
 static uint64_t elapsedTicks(void) {
-    uint64_t now = ReadTsc();
+    uint64_t now = ArchTimerRead();
     uint64_t ticks = now > origin ? now - origin : 0;
-    // A backwards TSC adjustment must never make an interval negative.
+    // A backwards counter adjustment must never make an interval negative.
     uint64_t previous = __atomic_load_n(&lastTicks, __ATOMIC_RELAXED);
     while (ticks > previous) {
         if (__atomic_compare_exchange_n(&lastTicks, &previous, ticks, 0,
@@ -138,7 +113,7 @@ int nanosleep(const struct timespec *req, struct timespec *remaining) {
             return -1;
         }
         ThreadYield();
-        __asm__ volatile("pause");
+        ArchRelax();
     }
     return 0;
 }

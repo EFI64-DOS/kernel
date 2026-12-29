@@ -1,3 +1,5 @@
+#include <asm/entry.h>
+#include <asm/cpu.h>
 #include "user.h"
 #include "mapping.h"
 #include "user_wait.h"
@@ -82,15 +84,6 @@ typedef struct {
     unsigned refs;
     UserFd table[OS_FD_LIMIT];
 } FileGroup;
-typedef struct {
-    _Alignas(16) unsigned char fx[512];
-    uint64_t frame[22]; // r15..rax, vector, error, RIP, CS, flags, RSP, SS
-    uint32_t mask;
-    int error;
-} SignalFrame;
-_Static_assert(sizeof(SignalFrame)%16==0,"signal frame alignment");
-extern _Noreturn void UserRestoreSignal(SignalFrame *);
-
 struct UserProcess {
     uintptr_t continuation; // UserEnter / UserLeave
     uint64_t root;
@@ -126,9 +119,6 @@ void UserTls(uint64_t *fs,uint64_t *gs) {
     *gs=activeUser->gs;
 }
 extern int userEnabled;
-extern int UserEnter(int, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
-extern _Noreturn void UserLeave(int);
-
 unsigned UserUid(void) { return activeUser ? activeUser->slot->euid : 0; }
 unsigned UserGid(void) { return activeUser ? activeUser->slot->egid : 0; }
 int UserPid(void) { return activeUser ? activeUser->slot->pid : 0; }
@@ -1395,31 +1385,20 @@ void UserTimer(uint64_t *frame,const void *fx) {
     if (p->pending) { resumePoint(p); return; }
     if (!UserInterrupted()) return;
     if (p->sigreturn) {
-        if (!VmmUserRange(p->root,frame[4]-64,64,1)) UserLeave(128+SIGSEGV);
+        if (!ArchSignalStackValid(p->root,frame)) UserLeave(128+SIGSEGV);
         if (p->signalDepth==4) UserLeave(128+SIGSEGV);
         SignalFrame *save=p->signals+p->signalDepth++;
-        memcpy(save->fx,fx,512);
-        memcpy(save->frame,frame-16,sizeof save->frame);
+        ArchSaveSignal(save,frame,fx,p->signalEntry);
         save->mask=p->mask;
         save->error=p->error;
         p->mask|=1u<<p->pending;
-        frame[1]=p->signalEntry;
-        frame[3]&=~0x500ull;
         return;
     }
-    uintptr_t sp = frame[4] - sizeof(uint64_t);
-    if (!VmmUserRange(p->root,sp,sizeof(uint64_t),1)) {
-        UserFault(14, 6, frame[1], sp);
-        return;
-    }
-    // MS x64 has no red zone. Never restore a kernel context from this stack.
-    memcpy((void *)sp,&frame[1],sizeof(uint64_t));
-    frame[4] = sp;
-    frame[1] = p->signalEntry;
+    ArchDeliverSignal(p->root,frame,p->signalEntry);
 }
 
 void UserFault(unsigned vector, uint64_t error, uint64_t rip, uint64_t address) {
-    if (activeUser && vector==14 && (error&15)==7) {
+    if (activeUser && ArchUserWriteFault(vector,error)) {
         activeUser->allocating=1;
         int rc=VmmCow(activeUser->root,address);
         activeUser->allocating=0;
@@ -1435,22 +1414,15 @@ void UserFault(unsigned vector, uint64_t error, uint64_t rip, uint64_t address) 
     // This target's Newlib formats %p as a 32-bit long.
     FsSerialPrintf("Ring 3 exception %u error=%x rip=%08x%08x cr2=%08x%08x\n", vector, (unsigned)error,
                    (unsigned)(rip >> 32), (unsigned)rip, (unsigned)(address >> 32), (unsigned)address);
-    activeUser->fault = vector == 6 ? 4 : vector == 0 ? 8 : 11;
+    activeUser->fault = ArchFaultSignal(vector);
     UserLeave(128 + vector);
 }
 
 // Compatibility thunks for PE applications that use the v4 function table.
 // The table contains only user addresses. Never copy supervisor callbacks.
 static int setup(UserProcess *p, Params *params, unsigned char *code, char *const argv[], char *const env[]) {
-    // Return from _start: mov r10d,eax; xor eax,eax; syscall; ud2
-    memcpy(code, "\x41\x89\xc2\x31\xc0\x0f\x05\x0f\x0b", 9);
-    for (int i = 1; i <= SYS_SLEEP; ++i) {
-        unsigned char *stub = code + 16 * i;
-        // mov r10,rcx; mov eax,imm32; syscall; ret
-        memcpy(stub, "\x49\x89\xca\xb8\0\0\0\0\x0f\x05\xc3", 11);
-        stub[4] = i;
-    }
-#define GATE(n) ((void *)(GATES + 16 * SYS_##n))
+    ArchBuildGates(code,SYS_SLEEP);
+#define GATE(n) ((void *)(GATES + ARCH_GATE_SIZE * SYS_##n))
     params->files = (OsFileApi){GATE(OPEN),  GATE(READ), GATE(WRITE), GATE(SEEK), GATE(CLOSE),
                                 GATE(FSTAT), GATE(STAT), GATE(SYNC),  GATE(MKDIR)};
     params->clock = (OsClockApi){GATE(TIME), GATE(RES), GATE(SLEEP)};
@@ -1562,7 +1534,7 @@ static int prepare(UserProcess *p, char *const argv[], char *const env[],
         ok=VmmPrivate(p->root,PARAMS+i,(char *)params+i,RW);
     // Reuse the gate scratch page for the initial stack return address.
     memset(code,0,4096);
-    *(uint64_t *)(code+4096-40)=GATES;
+    *(uint64_t *)(code+4096-ARCH_ENTRY_SPACE)=GATES;
     if (ok) ok=VmmPrivate(p->root,TOP-4096,code,RW);
     VmmFree(params);
     if (p->argc<0) return p->argc==-4 ? -4 : -3;
@@ -1589,7 +1561,7 @@ static int run(UserProcess *p) {
         ThreadSpace old = ThreadBind((ThreadSpace){p->root, (uintptr_t)p->block + KSTACK, p});
         if (p->childTid && VmmUserRange(p->root,p->childTid,4,1))
             *(int *)p->childTid=slot->pid;
-        int rc = UserEnter(p->argc, PARAMS + offsetof(Params, argv), PARAMS, TOP - 40, USER_IMAGE + p->entry);
+        int rc = UserEnter(p->argc, PARAMS + offsetof(Params, argv), PARAMS, TOP - ARCH_ENTRY_SPACE, USER_IMAGE + p->entry);
         UserWakeTid(p->root,p->clearTid);
         if (slot->tgid==slot->pid) {
             if (p->replacement || p->fault) terminatePeers(slot);
@@ -1598,7 +1570,7 @@ static int run(UserProcess *p) {
                 for (int i=0;i<PROC_SLOTS;i++)
                     if (processes+i!=slot && processes[i].tgid==slot->pid && processes[i].program) live++;
                 if (!live) break;
-                __asm__ volatile("sti":::"memory");
+                ArchIrqEnable();
                 ThreadYield();
             }
         }

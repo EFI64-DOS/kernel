@@ -1,5 +1,5 @@
-/include/jni.h
-/include/jni_md.h
+/common/include/jni.h
+/common/include/jni_md.h
 build/
 cmake-build-*/
 .local/

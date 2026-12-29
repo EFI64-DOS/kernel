@@ -1,3 +1,4 @@
+#include <asm/cpu.h>
 #include "heap.h"
 #include "fs.h"
 #include "user.h"
@@ -205,7 +206,7 @@ static int loadProgram(const char *path, char *const argv[], unsigned depth) {
         goto done;
     PeCoffHdr *coff = (void *)(raw + dos->e_lfanew);
     size_t offset = dos->e_lfanew + sizeof(*coff);
-    if (coff->Signature != 0x4550 || coff->Machine != 0x8664 ||
+    if (coff->Signature != 0x4550 || coff->Machine != ARCH_PE_MACHINE ||
         coff->SizeOfOptionalHeader < sizeof(PeOptHdr64) || coff->SizeOfOptionalHeader > bytes - offset)
         goto done;
     PeOptHdr64 *opt = (void *)(raw + offset);

@@ -63,6 +63,6 @@ void UserLoadTls(void) {
 void UserActivate(ThreadSpace space) {
     activeUser = space.process;
     if (userEnabled) UserLoadTls();
-    syscallTop = tss.rsp[0] = space.rsp0;
-    VmmSwitch(space.pml4_phys);
+    syscallTop = tss.rsp[0] = space.kernelStack;
+    VmmSwitch(space.root);
 }
