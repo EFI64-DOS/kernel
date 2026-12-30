@@ -1,4 +1,5 @@
 #include "user.h"
+#include <asm/smp.h>
 #include <stddef.h>
 
 #pragma pack(push, 1)
@@ -65,4 +66,29 @@ void UserActivate(ThreadSpace space) {
     if (userEnabled) UserLoadTls();
     syscallTop = tss.rsp[0] = space.kernelStack;
     VmmSwitch(space.root);
+}
+
+// The application CPU owns a private GDT, RSP0 and syscall landing pad.
+// It never binds a process to the boot CPU's kernel scheduler.
+extern void ApSyscall(void);
+void ApSegments(unsigned cpu,uintptr_t top,uintptr_t scratch) {
+    static Tss secondary[SMP_LIMIT];
+    static _Alignas(16) uint64_t tables[SMP_LIMIT][8];
+    uint64_t *table=tables[cpu];
+    wrmsr(0xc0000102,scratch);
+    for(int i=0;i<5;i++) table[i]=gdt[i];
+    uintptr_t base=(uintptr_t)&secondary[cpu];
+    secondary[cpu].iomap=sizeof(Tss);
+    secondary[cpu].rsp[0]=top;
+    table[5]=(sizeof(Tss)-1)|((base&0xffffff)<<16)|(0x89ull<<40)|((base&0xff000000)<<32);
+    table[6]=base>>32;
+    Gdtr gdtr={sizeof(gdt)-1,(uintptr_t)table};
+    UserLoadGdt(&gdtr);
+    wrmsr(0xc0000081,(0x10ull<<48)|(8ull<<32));
+    wrmsr(0xc0000082,(uintptr_t)ApSyscall);
+    wrmsr(0xc0000084,0x47700);
+}
+void ApTls(uint64_t fs,uint64_t gs) {
+    wrmsr(0xc0000100,fs);
+    wrmsr(0xc0000101,gs);
 }

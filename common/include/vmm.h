@@ -8,6 +8,7 @@ uint64_t VmmKernelRoot(void);
 uint64_t VmmCloneKernelMappings(void);
 int VmmMapPage(uint64_t root, uint64_t va, uint64_t pa, uint64_t flags);
 int VmmUnmapPage(uint64_t root, uint64_t va);
+int VmmReadUser(uint64_t root,void *dest,uint64_t src,size_t size);
 int VmmUserRange(uint64_t root, uint64_t va, size_t size, int write);
 int VmmMapLibrary(uint64_t root,uint64_t va,uintptr_t frame,int data);
 int VmmPrivate(uint64_t root,uint64_t va,const void *data,uint64_t flags);

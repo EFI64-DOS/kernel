@@ -1,3 +1,4 @@
+#include "../include/asm/vector.h"
 .text
 .globl UserLoadGdt
 UserLoadGdt:
@@ -40,10 +41,14 @@ UserEnter:
     movw %ax, %ds
     movw %ax, %es
     movq syscallTop(%rip), %rsp
-    subq $624, %rsp
+    subq $(ARCH_VECTOR_SIZE+112), %rsp
     xor %eax, %eax
     jmp syscallReturn
 freshImage:
+    cmpl $0,cpuAvx(%rip)
+    je 2f
+    vzeroupper
+2:
     pushq $0x1b
     pushq %r9
     pushq $0x202
@@ -98,7 +103,7 @@ UserSyscall:
     movq syscallTop(%rip), %rsp
     pushq savedUserRsp(%rip)
     pushq %rcx
-    # Frame copied by fork: FXSAVE, eight nonvolatiles, RIP and RSP.
+    # Frame copied by fork: vector state, eight nonvolatiles, RIP and RSP.
     pushq %rbx
     pushq %rbp
     pushq %rdi
@@ -107,15 +112,15 @@ UserSyscall:
     pushq %r13
     pushq %r14
     pushq %r15
-    subq $544, %rsp
-    fxsave64 32(%rsp)
+    subq $(ARCH_VECTOR_SIZE+32), %rsp
+    save_vector %rsp,32
     fxrstor64 cleanFx(%rip)
     movq %rcx, %r11
     # Both return addresses must be canonical and in the user PML4 slot.
     shrq $39, %r11
     cmpq $128, %r11
     jne badReturn
-    movq 616(%rsp), %r11
+    movq (ARCH_VECTOR_SIZE+104)(%rsp), %r11
     shrq $39, %r11
     cmpq $128, %r11
     jne badReturn
@@ -123,12 +128,11 @@ UserSyscall:
     movq %rdx, %r8
     movq %r10, %rdx
     movq %rax, %rcx
-    sti
     call syscall_dispatch
     cli
 syscallReturn:
-    fxrstor64 32(%rsp)
-    addq $544, %rsp
+    load_vector %rsp,32
+    addq $(ARCH_VECTOR_SIZE+32), %rsp
     popq %r15
     popq %r14
     popq %r13
@@ -146,6 +150,8 @@ syscallReturn:
     popq %rsp
     sysretq
 badReturn:
+    # Invalid return addresses bypass syscall_dispatch. Recall peers before exit.
+    call SmpStop
     movl $141, %ecx
     jmp UserLeave
 

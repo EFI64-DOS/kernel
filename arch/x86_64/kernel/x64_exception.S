@@ -1,3 +1,4 @@
+#include "../include/asm/vector.h"
 .text
 
 .extern X64ExceptionDispatch
@@ -76,14 +77,14 @@ x64_exception_common:
 
     movq %rsp, %r12
     andq $-16, %rsp
-    subq $0x220, %rsp
-    fxsave64 0x20(%rsp)       # leave MS x64 shadow space for the call
+    subq $(ARCH_VECTOR_SIZE+32), %rsp
+    save_vector %rsp,32       # leave MS x64 shadow space for the call
     movq 120(%r12), %rcx      # vector
     leaq 128(%r12), %rdx      # error code, RIP, CS, RFLAGS
     cld
     leaq 32(%rsp),%r8
     call X64ExceptionDispatch
-    fxrstor64 0x20(%rsp)
+    load_vector %rsp,32
     movq %r12, %rsp
 
     jmp restoreException
@@ -91,8 +92,8 @@ x64_exception_common:
 .global UserRestoreSignal
 UserRestoreSignal:
     cli
-    fxrstor64 (%rcx)
-    leaq 512(%rcx),%rsp
+    load_vector %rcx,0
+    leaq ARCH_VECTOR_SIZE(%rcx),%rsp
 restoreException:
     popq %r15
     popq %r14
@@ -111,3 +112,30 @@ restoreException:
     popq %rax
     addq $16, %rsp            # normalized vector and error code
     iretq
+
+EXCEPTION_NOERR 240
+# Re-execute SYSCALL on the scheduler CPU. No kernel work is performed
+# here and no memory is accessed through the incoming user stack.
+.global ApSyscall
+ApSyscall:
+    swapgs
+    movq %rsp,%gs:8
+    movq %gs:0,%rsp
+    pushq $0x1b
+    pushq %gs:8
+    swapgs
+    pushq $0x202
+    pushq $0x23
+    subq $2,%rcx
+    pushq %rcx
+    pushq $0
+    pushq $241
+    jmp x64_exception_common
+
+.global ApIdle
+ApIdle:
+    movq %rcx,%rsp
+    movq %rdx,%rcx
+    subq $32,%rsp
+    call ApWait
+    ud2

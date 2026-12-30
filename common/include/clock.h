@@ -3,6 +3,8 @@
 #include <stdint.h>
 
 void ClockInit(void);
+void ClockPreferences(void);
+uint64_t ClockReference(void);
 void ClockSetRealtime(uint64_t unix_ns);
 int ClockHasTimeSample(void);
 unsigned ClockUptimeMs(void);

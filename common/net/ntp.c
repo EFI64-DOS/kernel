@@ -4,6 +4,9 @@
 #include "clock.h"
 #include "ip_stack.h"
 #include "lwip/udp.h"
+#include "lwip/dns.h"
+#include "desktop_preferences.h"
+#include "fs.h"
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
@@ -84,28 +87,126 @@ static int unicast(uint32_t ip) {
     return first && first != 127 && first < 224;
 }
 
-static int queryServer(uint32_t server, uint64_t *unix_ns) {
+static int sendQuery(uint32_t server, Query *q, struct udp_pcb **out) {
     if (!unicast(server)) return -EINVAL;
     ip_addr_t addr = { lwip_htonl(server) };
     struct udp_pcb *pcb = udp_new();
     if (!pcb) return -ENOMEM;
-    Query q = {0};
     int rc = -EIO;
     if (udp_connect(pcb, &addr, 123) != ERR_OK) goto done;
-    udp_recv(pcb, receive, &q);
+    udp_recv(pcb, receive, q);
     struct pbuf *p = pbuf_alloc(PBUF_TRANSPORT, 48, PBUF_RAM);
     if (!p) { rc = -ENOMEM; goto done; }
     uint8_t *request = p->payload;
     memset(request, 0, 48);
     request[0] = 0x23;
-    q.sent = nowNs(CLOCK_MONOTONIC);
+    q->sent = nowNs(CLOCK_MONOTONIC);
     uint64_t now = nowNs(CLOCK_REALTIME);
     put32(request + 40, now / SECOND + NTP_EPOCH);
     put32(request + 44, ((now % SECOND) << 32) / SECOND);
-    memcpy(q.stamp, request + 40, 8);
+    memcpy(q->stamp, request + 40, 8);
     err_t result = udp_send(pcb, p);
     pbuf_free(p);
     if (result != ERR_OK) goto done;
+    *out=pcb;
+    return 0;
+done:
+    udp_remove(pcb);
+    return rc;
+}
+
+// Keep DNS and UDP waits out of the GUI and the shared I/O worker. Late
+// DNS callbacks must never complete a newer request after a link change.
+static char configured[PREF_HOST_SIZE]=PREF_NTP_DEFAULT;
+static int zoneMinutes;
+static struct {
+    char host[PREF_HOST_SIZE];
+    unsigned ticket;
+    int pending, result;
+    uint64_t started;
+    uint32_t address;
+    struct udp_pcb *pcb;
+    Query query;
+} syncJob;
+
+int ClockZoneMinutes(void) { return zoneMinutes; }
+
+static void finishSync(int result) {
+    if (syncJob.pcb) udp_remove(syncJob.pcb);
+    syncJob.pcb=NULL;
+    syncJob.pending=0;
+    syncJob.result=result;
+    if (!result) {
+        ClockSetRealtime(syncJob.query.sample);
+        FsSerialPrintf("NTP synchronized from %s\n",syncJob.host);
+    } else {
+        FsSerialPrintf("NTP failed for %s (%d), retaining current clock\n",syncJob.host,result);
+    }
+}
+
+void NtpConfigure(const char *host,int minutes) {
+    if (syncJob.pending && strcmp(syncJob.host,host)) finishSync(-ECANCELED);
+    strcpy(configured,host);
+    zoneMinutes=minutes;
+}
+
+static void resolvedHost(const char *name,const ip_addr_t *addr,void *id) {
+    (void)name;
+    if (!syncJob.pending || (uintptr_t)id!=syncJob.ticket) return;
+    if (addr) syncJob.address=lwip_ntohl(ip4_addr_get_u32(addr));
+    if (!syncJob.address) syncJob.result=-EHOSTUNREACH;
+}
+
+static uint32_t online;
+int NtpStart(const char *host) {
+    if (!IpReady()) return -ENETDOWN;
+    online=IpAddress(IpActive());
+    if (syncJob.pending) {
+        if (!strcmp(host,syncJob.host)) return syncJob.ticket;
+        finishSync(-ECANCELED);
+    }
+    syncJob.ticket=syncJob.ticket%0x7fffffff+1;
+    syncJob.pending=1;
+    syncJob.result=-EINPROGRESS;
+    syncJob.query=(Query){0};
+    syncJob.started=nowNs(CLOCK_MONOTONIC);
+    syncJob.address=0;
+    strcpy(syncJob.host,host);
+    ip_addr_t addr;
+    err_t rc=dns_gethostbyname(syncJob.host,&addr,resolvedHost,(void *)(uintptr_t)syncJob.ticket);
+    if (rc==ERR_OK) resolvedHost(host,&addr,(void *)(uintptr_t)syncJob.ticket);
+    else if (rc!=ERR_INPROGRESS) finishSync(-EHOSTUNREACH);
+    return syncJob.ticket;
+}
+
+int NtpStatus(unsigned ticket) {
+    return ticket && ticket==syncJob.ticket ? syncJob.result : -ECANCELED;
+}
+
+void NtpPoll(void) {
+    uint32_t address=IpReady()?IpAddress(IpActive()):0;
+    if (address!=online) {
+        if (syncJob.pending) finishSync(-ENETDOWN);
+        online=address;
+        if (address) NtpStart(configured);
+    }
+    if (!syncJob.pending) return;
+    uint64_t now=nowNs(CLOCK_MONOTONIC);
+    if (syncJob.result!=-EINPROGRESS) finishSync(syncJob.result);
+    else if (syncJob.pcb) {
+        if (syncJob.query.sample) finishSync(0);
+        else if (now-syncJob.query.sent>=4*SECOND) finishSync(-ETIMEDOUT);
+    } else if (syncJob.address) {
+        int rc=sendQuery(syncJob.address,&syncJob.query,&syncJob.pcb);
+        if (rc) finishSync(rc);
+    } else if (now-syncJob.started>=12*SECOND) finishSync(-EHOSTUNREACH);
+}
+
+static int queryServer(uint32_t server,uint64_t *unix_ns) {
+    Query q={0};
+    struct udp_pcb *pcb;
+    int rc=sendQuery(server,&q,&pcb);
+    if (rc) return rc;
     rc = -ETIMEDOUT;
     while (nowNs(CLOCK_MONOTONIC) - q.sent < 4 * SECOND) {
         IpPoll();
@@ -116,7 +217,6 @@ static int queryServer(uint32_t server, uint64_t *unix_ns) {
         }
         usleep(1000);
     }
-done:
     udp_remove(pcb);
     return rc;
 }
@@ -201,5 +301,5 @@ void NtpCommand(const char *args) {
     if (gmtime_r(&seconds, &utc))
         printf("%04d-%02d-%02d %02d:%02d:%02d UTC (%s)\n", utc.tm_year + 1900,
                utc.tm_mon + 1, utc.tm_mday, utc.tm_hour, utc.tm_min, utc.tm_sec,
-               ClockHasTimeSample() ? "NTP, unauthenticated" : "synthetic clock");
+               ClockHasTimeSample() ? "manual or network time" : ClockReference() ? "RTC with system preferences" : "synthetic clock");
 }

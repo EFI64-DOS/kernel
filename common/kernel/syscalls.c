@@ -380,7 +380,7 @@ int memcmp(const void *s1, const void *s2, size_t n) {
 
 
 // ==========================================
-// 2. File Descriptor Table (fd 3 .. 31)
+// 2. File Descriptor Table (fd 3 .. OS_FD_LIMIT-1)
 // ==========================================
 #define MAX_OPEN_FILES OS_FD_LIMIT
 #define FIRST_FILE_FD  3
@@ -388,6 +388,7 @@ int memcmp(const void *s1, const void *s2, size_t n) {
 
 typedef struct {
     BOOLEAN    InUse;
+    unsigned   lockMode;
     BOOLEAN    Disconnected;
     BOOLEAN    Writable;
     BOOLEAN    Dirty;
@@ -532,16 +533,18 @@ int open(const char *name, int flags, ...) {
     if (ProcPath(name,full)) {
         if (wantWrite) { errno=EROFS; return -1; }
         char data[PROC_BUFSIZE];
-        int size=ProcRead(full,data);
+        const char *source;
+        int size=ProcRead(full,data,&source);
         if (size<0) return -1;
         int fd=AllocFileSlot();
         if (fd<0) { errno=EMFILE; return -1; }
         OpenFileSlot *slot=gOpenFiles+fd;
         int log=!strcasecmp(full,"C:/proc/kmsg");
+        if (!log && source==data && size>=PROC_BUFSIZE) { errno=EOVERFLOW; return -1; }
         slot->DataCache=HeapTryAlloc(log ? 65537 : size+1);
         if (!slot->DataCache) { errno=ENOMEM; return -1; }
         if (log) size=KlogSnapshot((char *)slot->DataCache);
-        else memcpy(slot->DataCache,data,size);
+        else memcpy(slot->DataCache,source,size);
         slot->DataCache[size]=0;
         slot->Capacity=size+1;
         slot->Size=size;
@@ -646,7 +649,7 @@ int open(const char *name, int flags, ...) {
 
     UINT8 *buf = NULL;
     if (!entry.IsCd && entry.FileSize > 0) {
-        buf = (UINT8 *)malloc(entry.FileSize);
+        buf = (UINT8 *)HeapTryAlloc(entry.FileSize);
         if (!buf) {
             errno = ENOMEM;
             return -1;
@@ -944,12 +947,18 @@ int fstat(int file, struct stat *st) {
         snprintf(path,sizeof path,"%c:%s",'A'+slot->Entry.Drive,slot->Entry.EfsPath);
         if (FsFindPath((CHAR8 *)path,&e)) {
             st->st_mode=S_IFREG|e.permissions;
+            st->st_nlink=e.EfsLinks;
+            st->st_mtime=e.EfsModified;
+            memcpy(st->st_spare4,&e.EfsCreated,sizeof e.EfsCreated);
+            st->st_ino=e.EfsInodeNumber;
+            st->st_dev=FsTmpPath(e.Drive,e.EfsPath) ? OS_TMPFS_DEV : e.Drive;
             st->st_uid=e.uid;
             st->st_gid=e.gid;
         }
     }
+    if (!st->st_nlink) st->st_nlink=1;
     st->st_size    = (off_t)totalSize;
-    st->st_mtime   = (slot->RamIndex >= 0) ? 0 : FatEntryWriteTime(&slot->Entry);
+    if (!slot->Entry.EfsPath[0]) st->st_mtime = (slot->RamIndex >= 0) ? 0 : FatEntryWriteTime(&slot->Entry);
     st->st_blksize = 512;
     st->st_blocks  = (totalSize + 511) / 512;
     return 0;
@@ -967,9 +976,15 @@ int stat(const char *file, struct stat *st) {
     char proc[256];
     if (ProcPath(file,proc)) {
         char data[PROC_BUFSIZE];
-        int size=ProcRead(proc,data);
+        int size=ProcRead(proc,data,NULL);
         if (size<0 && errno!=EISDIR) return -1;
         st->st_mode=size<0 ? S_IFDIR|0555 : S_IFREG|0444;
+        st->st_nlink=1;
+        // Process subdirectories must differ from /proc for cycle detection.
+        if (size<0 && proc[7]) {
+            unsigned pid=!strcasecmp(proc+8,"self") ? UserPid() : strtoul(proc+8,NULL,10);
+            st->st_ino=1+pid%65535;
+        }
         st->st_size=size<0 ? 0 : size;
         st->st_blksize=512;
         return 0;
@@ -990,11 +1005,15 @@ int stat(const char *file, struct stat *st) {
         return -1;
     }
 
+    st->st_nlink = 1;
+    st->st_ino = entry.EfsPath[0] ? entry.EfsInodeNumber : entry.FirstCluster;
     st->st_dev = FsTmpPath(entry.Drive, entry.EfsPath) ? OS_TMPFS_DEV : entry.Drive;
     st->st_mode = entry.IsDirectory ? (S_IFDIR | 0755) :
                   (S_IFREG | ((entry.Attributes & 0x01) ? 0444 : 0666));
     if (entry.EfsPath[0]) {
         st->st_mode=(entry.IsDirectory ? S_IFDIR : S_IFREG)|entry.permissions;
+        st->st_nlink=entry.EfsLinks;
+        memcpy(st->st_spare4,&entry.EfsCreated,sizeof entry.EfsCreated);
         st->st_uid=entry.uid;
         st->st_gid=entry.gid;
     }
@@ -1003,6 +1022,61 @@ int stat(const char *file, struct stat *st) {
     st->st_blksize = 512;
     st->st_blocks  = FsBlocks(&entry);
     return 0;
+}
+
+// Open descriptions survive dup/fork and release their lock on last close.
+// EFS inode numbers are volume-local, including the separate tmpfs volume.
+static int sameFile(const FsDirEntry *a,const FsDirEntry *b) {
+    if (a->Drive!=b->Drive) return 0;
+    if (a->EfsPath[0] || b->EfsPath[0])
+        return a->EfsInodeNumber && a->EfsInodeNumber==b->EfsInodeNumber &&
+            FsTmpPath(a->Drive,a->EfsPath)==FsTmpPath(b->Drive,b->EfsPath);
+    return a->DirEntryLba && a->DirEntryLba==b->DirEntryLba &&
+        a->DirEntryOffset==b->DirEntryOffset;
+}
+
+int NativeSameFile(int a,int b) {
+    if (a<3 || b<3 || a>=MAX_OPEN_FILES || b>=MAX_OPEN_FILES) return 0;
+    return sameFile(&gOpenFiles[a].Entry,&gOpenFiles[b].Entry);
+}
+
+int ftruncate(int fd,off_t length);
+int NativeFileControl(int fd, unsigned op, uint64_t value) {
+    OpenFileSlot *s=GetFileSlot(fd);
+    if (!s) return EBADF;
+    if (op==SYS_FTRUNCATE) {
+        if (!s->Writable || s->RamIndex>=0) return EBADF;
+        if (value>UINT32_MAX) return EFBIG;
+        return ftruncate(fd,value) ? errno : 0;
+    }
+    if (op==SYS_FLOCK) {
+        unsigned mode=value&~4u;
+        if (value>15 || (mode!=1 && mode!=2 && mode!=8)) return EINVAL;
+        if (!s->Entry.EfsInodeNumber && !s->Entry.DirEntryLba) return ENOTSUP;
+        if (s->lockMode==mode) return 0;
+        s->lockMode=0;
+        if (mode==8) return 0;
+        for (int i=FIRST_FILE_FD;i<MAX_OPEN_FILES;i++) {
+            OpenFileSlot *other=&gOpenFiles[i];
+            if (other->InUse && !other->Disconnected && other->lockMode &&
+                (mode==2 || other->lockMode==2) && sameFile(&s->Entry,&other->Entry))
+                return EAGAIN;
+        }
+        s->lockMode=mode;
+        return 0;
+    }
+    if (!s->Entry.EfsPath[0]) return ENOTSUP;
+    char path[260];
+    FsDirEntry current;
+    snprintf(path,sizeof path,"%c:%s",'A'+s->Entry.Drive,s->Entry.EfsPath);
+    if (!FsFindPath((CHAR8 *)path,&current) || !sameFile(&current,&s->Entry)) return ENOENT;
+    if (op==SYS_FMTIME) {
+        if (s->Dirty && CommitOpenFile(fd)) return errno;
+        return FsSetMtime(&current,value);
+    }
+    int err=FsSetOwnerMode(path,-1,-1,value&0777);
+    if (!err) s->Entry.permissions=value&0777;
+    return err;
 }
 
 const OsFileApi NativeFiles = {
@@ -1258,14 +1332,13 @@ int ftruncate(int fd, off_t length) {
         slot->Size = (UINT32)length;
         return 0;
     }
-    UINT8 *data = realloc(slot->DataCache, (size_t)length);
+    UINT8 *data = HeapTryRealloc(slot->DataCache, (size_t)length);
     if (length && !data) { errno = ENOMEM; return -1; }
     if ((UINT32)length > slot->Size) memset(data + slot->Size, 0, (UINT32)length - slot->Size);
     slot->DataCache = data;
     slot->Dirty = TRUE;
     slot->Size = (UINT32)length;
     slot->Capacity = (UINT32)length;
-    if (slot->Offset > slot->Size) slot->Offset = slot->Size;
     /* File contents are held in DataCache until close().  Committing here
        would replace the FAT chain while the DOS handle is still open; DOS
        commonly follows a zero-length truncate with more writes on that same

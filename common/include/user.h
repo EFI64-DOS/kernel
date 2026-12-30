@@ -18,13 +18,17 @@ void UserLoadTls(void);
 void UserCpuInit(void);
 void UserActivate(ThreadSpace space);
 ThreadSpace ThreadBind(ThreadSpace space);
-int ExecEdosProgram(const uint8_t *, size_t, char *const [], OsApi *, const char *path);
+int ExecEdosProgram(const uint8_t *,size_t,char *const [],OsApi *,const char *path);
+// Consumes the raw file buffer, including on failure.
+int ExecEdosOwned(uint8_t *, size_t, char *const [], OsApi *, const char *path);
 // Consumes both image and permissions, even on failure.
 int UserRun(void *image, size_t size, uint8_t *permissions, size_t entry, size_t stack,
             const void *dynamic, size_t dynBytes,
             char *const argv[], OsApi *api, const char *path);
 // True only for allocations made on behalf of a native syscall.
 unsigned UserQuantum(void);
+unsigned UserParallel(UserProcess *);
+void UserSamplePeer(UserProcess *);
 unsigned UserUid(void);
 unsigned UserGid(void);
 int UserAllocating(void);

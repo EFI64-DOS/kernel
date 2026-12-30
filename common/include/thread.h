@@ -12,7 +12,9 @@ int  ThreadCurrentId(void);
 void ThreadInit(void);
 int  ThreadCreate(ThreadEntryFn entry, void *arg, size_t stackSize);
 void ThreadYield(void);
-void ThreadUserTick(void);
+void ThreadUserTick(uint64_t *,void *);
+void ThreadParallel(void);
+unsigned ThreadSamplePeers(unsigned mask);
 unsigned ThreadCount(void);
 
 // Single CPU, interrupts disabled. Each wake runs one bounded callback on

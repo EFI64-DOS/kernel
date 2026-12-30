@@ -22,14 +22,17 @@ int UserSnapshot(unsigned index, ProcInfo *out);
 int UserPid(void);
 unsigned UserRunnable(void);
 void UserSample(void);
-void ProcTick(int user);
+void ProcTick(int user,unsigned busyPeers);
 int ProcWorkerId(void);
 void ProcCounters(uint64_t *,uint64_t *,uint64_t *,uint64_t *);
 void ProcNetworkPoll(void);
 int ProcPath(const char *path, char full[256]);
 int ProcList(const char *full, char *out, unsigned capacity);
-int ProcRead(const char *full, char buf[PROC_BUFSIZE]);
+// Optional source points to buf or a larger, immutable kernel snapshot.
+int ProcRead(const char *full, char buf[PROC_BUFSIZE], const char **source);
 
-void KlogWrite(const char *text);
+void KlogBootConsole(int enabled);
+// Returns nonzero if this message was also displayed on the boot console.
+int KlogWrite(const char *text);
 int KlogSnapshot(char *out);
 void KlogClear(void);

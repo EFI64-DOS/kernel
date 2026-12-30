@@ -1,4 +1,5 @@
 #include "user.h"
+#include <asm/smp.h>
 #include "tty.h"
 #include "proc.h"
 #include "thread.h"
@@ -46,7 +47,7 @@ DECLARE_EXCEPTION(16); DECLARE_EXCEPTION(17); DECLARE_EXCEPTION(18); DECLARE_EXC
 DECLARE_EXCEPTION(20); DECLARE_EXCEPTION(21); DECLARE_EXCEPTION(22); DECLARE_EXCEPTION(23);
 DECLARE_EXCEPTION(24); DECLARE_EXCEPTION(25); DECLARE_EXCEPTION(26); DECLARE_EXCEPTION(27);
 DECLARE_EXCEPTION(28); DECLARE_EXCEPTION(29); DECLARE_EXCEPTION(30); DECLARE_EXCEPTION(31);
-DECLARE_EXCEPTION(32);
+DECLARE_EXCEPTION(32); DECLARE_EXCEPTION(240);
 extern void x64_exception_unexpected(void);
 
 static void set_gate(unsigned vector, void (*handler)(void))
@@ -76,6 +77,7 @@ void ExceptionInstall(void)
     __asm__ __volatile__("mov %%cs, %0" : "=r"(gKernelCodeSelector));
     for (unsigned i = 0; i < 256; ++i)
         set_gate(i, i < 32 ? handlers[i] : x64_exception_unexpected);
+    set_gate(240,x64_exception_240);
     set_gate(32, x64_exception_32);
     X64Idtr idtr = { (uint16_t)(sizeof(gIdt) - 1), (uint64_t)(uintptr_t)gIdt };
     __asm__ __volatile__("lidt %0" : : "m"(idtr) : "memory");
@@ -127,17 +129,20 @@ static void wait_for_key(void)
 
 void X64ExceptionDispatch(uint64_t vector, uint64_t *frame,const void *fx)
 {
+    unsigned sampled;
+    if (SmpInterrupt(vector,frame,fx,&sampled)) return;
     if (vector == 32) {
         KbdTimerInterrupt();
-        ProcTick((frame[2] & 3) == 3);
+        ProcTick((frame[2] & 3) == 3,ThreadSamplePeers(sampled));
         TtyTick();
         // Preempt only user frames. The exception stub saved all GPRs,
         // FP state and the IRET frame on this thread's private stack.
         if ((frame[2] & 3) == 3) {
             __asm__ volatile("sti" ::: "memory");
-            ThreadUserTick();
+            ThreadUserTick(frame,(void *)fx);
             UserTimer(frame,fx);
             __asm__ volatile("cli" ::: "memory");
+            ThreadParallel();
         }
         return;
     }

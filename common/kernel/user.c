@@ -11,6 +11,8 @@
 #include "ip_stack.h"
 #include "disk_controller.h"
 #include "clock.h"
+#include "ntp.h"
+#include "desktop_preferences.h"
 #include <fcntl.h>
 #include "installer.h"
 #include "download.h"
@@ -22,6 +24,7 @@
 #include "user_fd.h"
 #include "heap.h"
 #include "thread.h"
+#include <asm/smp.h>
 #include "tty.h"
 #include <limits.h>
 // Match the Newlib wait ABI without including the emu2 wait stub.
@@ -34,6 +37,7 @@ enum { OS_WNOHANG=1, OS_WUNTRACED=2 };
 #include <stdlib.h>
 #include "proc.h"
 #include "dev.h"
+#include "kdriver.h"
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -42,8 +46,8 @@ int AccountRequest(unsigned op,OsAccount *a);
 
 #define GATES (USER_BASE + 0x10000)
 #define PARAMS (USER_BASE + 0x20000)
-#define HEAP (USER_BASE + 0x10000000)
-#define VIDEO (USER_BASE + 0x20000000)
+#define HEAP USER_HEAP_BASE
+#define VIDEO (USER_BASE + (2ull<<30))
 #define TOP (USER_END - 4096)
 #define KSTACK (256 * 1024)
 #define ARG_SPACE 65536
@@ -55,7 +59,8 @@ typedef struct {
     unsigned uid, gid, euid, egid;
     int tty, pgid, leader, session, stopped, reportStop, priority;
     uint32_t signals;
-    uint64_t start, ticks;
+    uint64_t start, ticks, departedTicks;
+    unsigned affinity;
     UserProcess *program;
     char owner[32],exitedName[64];
 } ProcessSlot;
@@ -66,6 +71,8 @@ static int foregroundGroup[TTY_SLOTS];
 typedef struct {
     OsWindowLaunch launch;
     OsWindowFrame frame;
+    uint64_t pixels;
+    unsigned pitch;
     OsWindowEvent queue[32];
     unsigned head,tail;
 } WindowPort;
@@ -74,6 +81,7 @@ static void releaseFrame(ProcessSlot *s) {
     if (s->tty<TTY_COUNT) return;
     WindowPort *port=ports+(s->tty-TTY_COUNT);
     if (port->frame.owner==s->pid) {
+        port->pixels=0;
         port->frame.owner=0;
         port->frame.version++;
         port->head=port->tail=0;
@@ -97,6 +105,7 @@ struct UserProcess {
     int pending, raw, secret;
     unsigned authenticated, targetUid, targetGid;
     char authenticatedName[32];
+    char executable[256];
     int argc, loading, fault, shell, dosChild, setupClient;
     AddressSpace *mm;
     FileGroup *group;
@@ -131,6 +140,13 @@ unsigned UserRunnable(void) {
     }
     return count;
 }
+
+unsigned UserParallel(UserProcess *p) {
+    if(!p || !p->slot || p->slot->program!=p || p->slot->stopped ||
+       p->slot->groupExit || p->slot->exited) return 0;
+    return p->slot->affinity;
+}
+void UserSamplePeer(UserProcess *p) { p->slot->ticks++; }
 
 void UserSample(void) {
     if (activeUser) activeUser->slot->ticks++;
@@ -654,7 +670,7 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
         if (!VALID(a,sizeof(OsMap),0)) break;
         OsMap r=*(OsMap *)a;
         if ((r.flags&MAP_FIXED) && memoryBusy(p,r.addr,r.length)) return jobError(p,EBUSY);
-        intptr_t result=MapCreate(p->mm,p->files,&r);
+        intptr_t result=MapCreate(p->mm,p->files,&r,&api->Screen);
         return result<0?jobError(p,-result):result;
     }
     case SYS_MUNMAP: case SYS_MPROTECT: case SYS_MSYNC:
@@ -682,6 +698,33 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
         return err<0?jobError(p,-err):err;
     }
     case SYS_ARCH_PRCTL:
+        if(a==ARCH_EDOS_CPU_COUNTS) {
+            if(!VALID(b,8,1)) break;
+            unsigned counts[2]={SmpCount(),SmpConfigured()};
+            memcpy((void *)b,counts,sizeof counts);
+            return 0;
+        }
+        if(a==ARCH_EDOS_GET_AFFINITY || a==ARCH_EDOS_SET_AFFINITY) {
+            if(!VALID(b,8,a==ARCH_EDOS_GET_AFFINITY)) break;
+            unsigned *arg=(void *)b;
+            ProcessSlot *target=arg[0]?findPid(arg[0]):s;
+            if(!target || target->tgid!=s->tgid || !target->program) return jobError(p,ESRCH);
+            if(a==ARCH_EDOS_GET_AFFINITY) arg[1]=target->affinity;
+            else {
+                unsigned mask=arg[1]&SmpMask();
+                if(!mask) return jobError(p,EINVAL);
+                // All kernel transitions and initial execution require the BSP.
+                if(!(mask&1)) return jobError(p,ENOTSUP);
+                target->affinity=mask;
+            }
+            return 0;
+        }
+        if(a==ARCH_EDOS_STACK) {
+            if(!VALID(b,16,1)) break;
+            uint64_t bounds[2]={TOP-p->stack,p->stack};
+            memcpy((void *)b,bounds,sizeof bounds);
+            return 0;
+        }
         if (a==ARCH_SET_FS || a==ARCH_SET_GS) {
             if (b>=0x800000000000ull) return jobError(p,EPERM);
             if (a==ARCH_SET_FS) p->fs=b; else p->gs=b;
@@ -765,7 +808,7 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
             port->launch=request;
             return 0;
         }
-        if (a==WT_PUBLISH || a==WT_POLL) {
+        if (a==WT_PUBLISH || a==WT_POLL || a==WT_SURFACE) {
             if (s->tty<TTY_COUNT || !UserForeground()) return jobError(p,ENOTTY);
             WindowPort *port=ports+(s->tty-TTY_COUNT);
             OsWindowFrame *frame=&port->frame;
@@ -775,12 +818,40 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
                 memcpy((void *)c,&port->queue[port->head++%32],sizeof(OsWindowEvent));
                 return 1;
             }
-            if (!c) { releaseFrame(s); return 0; }
+            if (!c) {
+                // A resize retires the pixel storage but keeps queued input.
+                if (a==WT_SURFACE) {
+                    if (frame->owner==s->pid) port->pixels=0;
+                } else releaseFrame(s);
+                return 0;
+            }
+            if (a==WT_SURFACE) {
+                if (!VALID(c,sizeof(OsPixelSurface),0)) break;
+                OsPixelSurface surface=*(OsPixelSurface *)c;
+                if (!surface.width || !surface.height || surface.width>4096 || surface.height>4096 ||
+                    surface.pitch<surface.width*4 || surface.pitch>16384 || (surface.pitch&3))
+                    return jobError(p,EINVAL);
+                size_t span=(surface.height-1)*surface.pitch+surface.width*4;
+                if (!VALID(surface.pixels,span,0)) break;
+                if (frame->owner!=s->pid) port->head=port->tail=0;
+                port->pixels=surface.pixels;
+                port->pitch=surface.pitch;
+                frame->version++;
+                frame->owner=s->pid;
+                frame->width=surface.width;
+                frame->height=surface.height;
+                frame->count=1;
+                frame->words[0]=OS_PIXELS;
+                memcpy(frame->title,surface.title,sizeof frame->title);
+                frame->title[sizeof frame->title-1]=0;
+                return 0;
+            }
             if (!VALID(c,sizeof *frame,0)) break;
             const OsWindowFrame *src=(const OsWindowFrame *)c;
             if (src->count>OS_WORDS || src->width>8192 || src->height>8192)
                 return jobError(p,EINVAL);
             if (frame->owner!=s->pid) port->head=port->tail=0;
+            port->pixels=0;
             unsigned version=frame->version+1;
             memcpy(frame,src,sizeof *frame);
             frame->owner=s->pid;
@@ -801,6 +872,25 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
             *(OsWindowLaunch *)c=port->launch;
             memset(&port->launch,0,sizeof port->launch);
             return 1;
+        }
+        if (a==WT_REGION) {
+            if (!VALID(c,sizeof(OsPixelRegion),0)) break;
+            OsPixelRegion r=*(OsPixelRegion *)c;
+            OsWindowFrame *f=&port->frame;
+            ProcessSlot *owner=findPid(f->owner);
+            if (!port->pixels || !owner || !owner->program || owner->tty!=q->tty ||
+                f->version!=r.version) return jobError(p,EAGAIN);
+            if (!r.width || !r.height || r.x>=f->width || r.y>=f->height ||
+                r.width>f->width-r.x || r.height>f->height-r.y ||
+                r.width*r.height>16384) return jobError(p,EINVAL);
+            unsigned bytes=r.width*4;
+            if (!VALID(r.dest,bytes*r.height,1)) break;
+            for (unsigned i=0;i<r.height;i++) {
+                uint64_t src=port->pixels+(r.y+i)*port->pitch+r.x*4;
+                if (!VmmReadUser(owner->program->root,(void *)(r.dest+i*bytes),src,bytes))
+                    return jobError(p,EFAULT);
+            }
+            return 0;
         }
         if (a==WT_FRAME) {
             if (!VALID(c,sizeof(OsWindowFrame),1)) break;
@@ -865,7 +955,7 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
         memset(request.replacement,0,sizeof request.replacement);
         *(OsAccount *)b=request;
         if (err) return jobError(p,err);
-        if (a<=ACCOUNT_SU) {
+        if (a<=ACCOUNT_SU || a==ACCOUNT_SUDO) {
             // One credential transition only, never inherited or exec'd.
             p->authenticated=1;
             strcpy(p->authenticatedName,request.name);
@@ -926,12 +1016,30 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
                 return jobError(p,EBUSY);
         s->leader=1;
         s->session=foregroundGroup[0]=s->pgid=s->pid;
+        // tty1 is ready for login or an interactive shell. Earlier runit
+        // scripts also execute sh, so loading the shell image is too early.
+        KlogBootConsole(0);
         return FsLoginRequired();
     case SYS_REBOOT:
         if (s->uid) return jobError(p,EPERM);
         if (!FsFlushWrites()) return jobError(p,EIO);
         AtkbdcReboot();
         return jobError(p,EIO);
+    case SYS_TIME_ZONE: return ClockZoneMinutes()-PREF_ZONE_MIN;
+    case SYS_NTP_STATUS: return NtpStatus(a);
+    case SYS_TIME_CONFIG:
+    case SYS_NTP_START: {
+        if (s->uid) return jobError(p,EPERM);
+        if (!VALID(a,PREF_HOST_SIZE,0)) break;
+        char host[PREF_HOST_SIZE];
+        memcpy(host,(void *)a,sizeof host);
+        if (!prefValidHost(host)) return jobError(p,EINVAL);
+        if (op==SYS_NTP_START) return NtpStart(host);
+        if (b>PREF_ZONE_MAX-PREF_ZONE_MIN) return jobError(p,EINVAL);
+        NtpConfigure(host,(int)b+PREF_ZONE_MIN);
+        return 0;
+    }
+    case SYS_CLOCK_REFERENCE: return ClockReference();
     case SYS_CLOCK_SET: {
         if (s->uid) return jobError(p,EPERM);
         if (!VALID(b,sizeof(struct timespec),0)) break;
@@ -1020,7 +1128,7 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
         // Legacy one-argument callers create the arena as before. Passing its base asks for
         // a larger total capacity. Never move or discard live allocations.
         size_t old=p->mm->heapSize;
-        if (!a || a>(32u<<20) || (old && b!=HEAP)) return 0;
+        if (!a || a>USER_HEAP_END-HEAP || (old && b!=HEAP)) return 0;
         for (size_t i=old;i<a;i+=4096) {
             if (!VmmPrivate(p->root,HEAP+i,NULL,RW)) {
                 while (i>old) {
@@ -1124,6 +1232,11 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
         return PARAMS + offsetof(Params, env);
     case SYS_OPEN:
         if (!stringOk(p, a, 512)) break;
+        if (api->Spawn && (b&0x100000)) { // musl O_NOFOLLOW
+            char full[256],target[16];
+            if (!strcmp((char *)a,"/proc/self/exe") ||
+                (FsResolvePath((char *)a,full) && FsRootLink(full,target))) return jobError(p,ELOOP);
+        }
         if (api->Spawn && !DevLookup((char *)a) && !ProcPath((char *)a,NULL)) {
             unsigned need=(b&O_ACCMODE)==O_WRONLY ? 0 : 4;
             if ((b&O_ACCMODE)!=O_RDONLY || (b&O_TRUNC)) need|=2;
@@ -1139,14 +1252,70 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
         if (c > INT32_MAX || (c && !VALID(b, c, op == SYS_READ))) break;
         p->pin=b; p->pinSize=c;
         return heldIO(p,op,a,b,c);
+    case SYS_DRIVER: {
+        if (UserUid() || p->slot->uid) return jobError(p,EPERM);
+        if (!stringOk(p,b,256)) break;
+        char path[256];
+        memcpy(path,(void *)b,strlen((char *)b)+1);
+        err=DriverManage(a,path);
+        return err ? jobError(p,err) : 0;
+    }
+    case SYS_IOCTL: {
+        int node=FdDevice(p->files,a,NULL);
+        if (node>=DEV_DRIVER) {
+            long rc=DriverIoctl(p->root,node,b,c);
+            return rc<0 ? jobError(p,rc>=-4095 ? -rc : EIO) : rc;
+        }
+        err=DevIoctl(p->root,&api->Screen,node,b,c);
+        return err ? jobError(p,err) : 0;
+    }
     case SYS_FSTAT:
         if (!VALID(b, sizeof(struct stat), 1)) break;
         return FdCall(api, p->files, op, a, b, c);
+    case SYS_RECORD_LOCK: {
+        if (a>=OS_FD_LIMIT) return jobError(p,EBADF);
+        if (b>OS_WAIT_LOCK) return jobError(p,EINVAL);
+        if (!VALID(c,sizeof(OsRecordLock),b==OS_QUERY_LOCK)) break;
+        OsRecordLock lock;
+        memcpy(&lock,(void *)c,sizeof lock);
+        err=FdRecordLock(p->files,a,b,&lock,s->tgid);
+        if (err) return jobError(p,err);
+        if (b==OS_QUERY_LOCK) memcpy((void *)c,&lock,sizeof lock);
+        return 0;
+    }
+    case SYS_INET: {
+        if (a>=OS_FD_LIMIT || !VALID(b,sizeof(OsInet),1)) break;
+        OsInet req;
+        memcpy(&req,(void *)b,sizeof req);
+        if (req.operation==OS_DNS) {
+            if (!stringOk(p,req.buffer,256)) break;
+            char host[256];
+            strcpy(host,(const char *)req.buffer);
+            uint32_t ip=0x7f000001;
+            if (strcasecmp(host,"localhost")) {
+                int rc=IpResolve(host,&ip);
+                if (rc) return jobError(p,-rc);
+            }
+            if (!VALID(b,sizeof(OsInet),1)) break;
+            req.address=ip;
+            memcpy((void *)b,&req,sizeof req);
+            return 0;
+        }
+        if (req.operation>=OS_SEND && req.operation<=OS_PEEK) {
+            if (req.length>65535) return jobError(p,EMSGSIZE);
+            if (req.length && !VALID(req.buffer,req.length,req.operation>=OS_RECV)) break;
+        }
+        int rc=FdInet(p->files,a,&req);
+        if (rc<0) return jobError(p,-rc);
+        memcpy((void *)b,&req,sizeof req);
+        return rc;
+    }
     case SYS_SEEK:
     case SYS_SYNC:
     case SYS_CLOSE:
     case SYS_DUP:
     case SYS_DUP2:
+    case SYS_FLOCK: case SYS_FTRUNCATE: case SYS_FCHMOD: case SYS_FMTIME:
     case SYS_FCNTL:
         return FdCall(api, p->files, op, a, b, c);
     case SYS_DLOPEN: {
@@ -1168,6 +1337,17 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
     case SYS_READLINK: {
         if (!stringOk(p,a,512)) break;
         if (!c) return jobError(p,EINVAL);
+        if (!strcmp((char *)a,"/proc/self/exe")) {
+            char path[264];
+            if (!p->executable[0]) return jobError(p,ENOENT);
+            if (p->executable[0]=='C') strcpy(path,p->executable+2);
+            else snprintf(path,sizeof path,"/mnt/%c%s",p->executable[0],p->executable+2);
+            size_t len=strlen(path);
+            if (len>c) len=c;
+            if (!VALID(b,len,1)) break;
+            memcpy((void *)b,path,len);
+            return len;
+        }
         char full[256], target[16];
         if ((err=FsAccess((char *)a,0,0))) return jobError(p,err);
         if (!FsResolvePath((char *)a,full)) return jobError(p,ENOENT);
@@ -1180,6 +1360,19 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
     }
     case SYS_STAT:
         if (stringOk(p, a, 512) && VALID(b, sizeof(struct stat), 1)) {
+            if (api->Spawn && !strcmp((char *)a,"/proc/self/exe")) {
+                if (!p->executable[0]) return jobError(p,ENOENT);
+                if (c==1) {
+                    struct stat *st=(void *)b;
+                    memset(st,0,sizeof *st);
+                    st->st_mode=S_IFLNK|0777;
+                    st->st_nlink=1;
+                    st->st_size=strlen(p->executable+2)+(p->executable[0]=='C'?0:6);
+                    return 0;
+                }
+                if ((err=FsAccess(p->executable,0,0))) return jobError(p,err);
+                return f->Stat(p->executable,(void *)b);
+            }
             if (api->Spawn && !DevLookup((char *)a) && !ProcPath((char *)a,NULL) &&
                 (err=FsAccess((char *)a,0,0))) return jobError(p,err);
             if (c == 1) {
@@ -1242,6 +1435,18 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
         if (FsResolvePath((char *)a,(char *)b)) return 0;
         p->error = ENAMETOOLONG;
         return -1;
+    case SYS_LINK: {
+        if (!stringOk(p,a,256) || !stringOk(p,b,256)) break;
+        char src[256],dst[256];
+        if (!*(char *)a || !*(char *)b || !FsResolvePath((char *)a,src) ||
+            !FsResolvePath((char *)b,dst)) return jobError(p,ENOENT);
+        if (!api->Spawn || DevLookup(src) || DevLookup(dst) ||
+            ProcPath(src,NULL) || ProcPath(dst,NULL)) return jobError(p,EROFS);
+        err=FsAccess(src,0,0);
+        if (!err) err=FsAccess(dst,0,ACCESS_PARENT);
+        if (!err) err=FsHardLink(src,dst);
+        return err ? jobError(p,err) : 0;
+    }
     case SYS_UNLINK:
     case SYS_RMDIR:
     case SYS_RENAME:
@@ -1297,6 +1502,25 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
         break;
     case SYS_TIME:
     case SYS_RES:
+        // musl clock IDs 2 and 3 are process and thread CPU time. Named
+        // thread clocks are the complemented TID and scoped to this group.
+        if(a==2 || a==3 || (int)a < -1) {
+            if((op==SYS_TIME || b) && !VALID(b,sizeof(struct timespec),1)) break;
+            uint64_t ticks=s->ticks;
+            if(a==2) {
+                ticks=0;
+                for(int i=0;i<PROC_SLOTS;i++)
+                    if(processes[i].tgid==s->tgid)
+                        ticks+=processes[i].ticks+processes[i].departedTicks;
+            } else if(a!=3) {
+                ProcessSlot *q=findPid(~(int)a);
+                if(!q || !q->program || q->tgid!=s->tgid) return jobError(p,ESRCH);
+                ticks=q->ticks;
+            }
+            if(op==SYS_RES) ticks=1;
+            if(b) *(struct timespec *)b=(struct timespec){ticks/250,(ticks%250)*4000000};
+            return 0;
+        }
         if (VALID(b, sizeof(struct timespec), 1))
             return (op == SYS_TIME ? clock->GetTime : clock->GetRes)(a, (void *)b);
         break;
@@ -1314,6 +1538,8 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
 }
 
 intptr_t syscall_dispatch(uintptr_t op, uintptr_t a, uintptr_t b, uintptr_t c) {
+    SmpStop();
+    ArchIrqEnable();
     UserProcess *p = activeUser;
     resumePoint(p);
     if (op == SYS_ERROR)
@@ -1323,7 +1549,7 @@ intptr_t syscall_dispatch(uintptr_t op, uintptr_t a, uintptr_t b, uintptr_t c) {
                  op==SYS_READ || op==SYS_WRITE || op==SYS_SPAWN || op==SYS_TLS_EXCHANGE;
     // Kernel services (including Setup) have their own lifetime and may
     // run synchronously under a shell. Only account native resource calls.
-    p->allocating = op==SYS_MMAP || op==SYS_CLONE || op==SYS_MSYNC || op==SYS_MUNMAP ||
+    p->allocating = op==SYS_FTRUNCATE || op==SYS_MMAP || op==SYS_CLONE || op==SYS_MSYNC || op==SYS_MUNMAP ||
                     op==SYS_DLOPEN || op==SYS_ALLOC || op==SYS_FORK || op==SYS_EXECVE ||
                     op==SYS_SPAWN || op==SYS_OPEN || op==SYS_WRITE ||
                     op==SYS_PRINT || op==SYS_PIPE || op==SYS_LIST_NAMES ||
@@ -1415,6 +1641,12 @@ void UserFault(unsigned vector, uint64_t error, uint64_t rip, uint64_t address) 
     FsSerialPrintf("Ring 3 exception %u error=%x rip=%08x%08x cr2=%08x%08x\n", vector, (unsigned)error,
                    (unsigned)(rip >> 32), (unsigned)rip, (unsigned)(address >> 32), (unsigned)address);
     activeUser->fault = ArchFaultSignal(vector);
+    ProcessSlot *slot=activeUser->slot;
+    if(slot->tgid!=slot->pid) {
+        ProcessSlot *leader=findPid(slot->tgid);
+        if(leader && !leader->groupExit) leader->groupExit=-activeUser->fault;
+        terminatePeers(slot);
+    }
     UserLeave(128 + vector);
 }
 
@@ -1429,7 +1661,7 @@ static int setup(UserProcess *p, Params *params, unsigned char *code, char *cons
     OsFramebuffer screen = p->api.Screen;
     if (screen.pixels) {
         size_t length = (size_t)screen.stride * screen.height * 4;
-        if (((uintptr_t)screen.pixels & 4095) || (length & 4095))
+        if (((uintptr_t)screen.pixels & 4095) || ((length & 4095) && !ConsoleOwnsBuffer(screen.pixels)))
             screen = (OsFramebuffer){0};
         else {
             if (!map(p, VIDEO, (uintptr_t)screen.pixels, length, RW))
@@ -1478,6 +1710,7 @@ static ProcessSlot *newSlot(int parent) {
         }
         ProcessSlot *owner=findPid(parent);
         processes[i] = (ProcessSlot){.pid=lastPid,.tgid=lastPid,.parent=parent,.tty=TtyCurrent(),
+            .affinity=owner?owner->affinity:SmpMask(),
             .pgid=owner ? owner->pgid : lastPid};
         if (owner) {
             strcpy(processes[i].owner,owner->owner);
@@ -1515,7 +1748,7 @@ static int prepare(UserProcess *p, char *const argv[], char *const env[],
                    const void *dynamic, size_t dynBytes) {
     p->mm=HeapTryAlloc(sizeof *p->mm);
     if (!p->mm) return -3;
-    *p->mm=(AddressSpace){.refs=1};
+    *p->mm=(AddressSpace){.refs=1,.imageSize=PAGE_ROUND(p->size)};
     p->group=HeapTryAlloc(sizeof *p->group);
     if (!p->group) return -3;
     *p->group=(FileGroup){.refs=1};
@@ -1580,6 +1813,8 @@ static int run(UserProcess *p) {
         ThreadBind(old);
         slot->program = NULL;
         if (slot->tgid!=slot->pid) {
+            ProcessSlot *leader=findPid(slot->tgid);
+            if(leader) leader->departedTicks+=slot->ticks;
             discard(p);
             *slot=(ProcessSlot){0};
             return rc;
@@ -1588,13 +1823,16 @@ static int run(UserProcess *p) {
             UserProcess *next = p->replacement;
             next->slot = slot;
             FdCopy(next->files,p->files);
+            FdMoveLocks(p->files,next->files);
             next->mask=p->mask;
             FdCloseAll(next->files, 1);
             discard(p);
             p = next;
             continue;
         }
-        if (slot->groupExit) {
+        if (slot->groupExit<0) {
+            p->fault=-slot->groupExit;
+        } else if (slot->groupExit) {
             rc=slot->groupExit-1;
             p->fault=0;
         }
@@ -1654,6 +1892,7 @@ static int cloneProcess(UserProcess *p,const OsClone *r) {
         .fs=(flags&CLONE_SETTLS)?r->tls:p->fs,.gs=p->gs,
         .clearTid=(flags&CLONE_CHILD_CLEARTID)?r->ctid:0,
         .childTid=(flags&CLONE_CHILD_SETTID)?r->ctid:0};
+    strcpy(child->executable,p->executable);
     if (!r->stack) {
         child->signalDepth=p->signalDepth;
         memcpy(child->signals,p->signals,sizeof p->signals);
@@ -1666,12 +1905,12 @@ static int cloneProcess(UserProcess *p,const OsClone *r) {
     } else {
         child->mm=HeapTryAlloc(sizeof *child->mm);
         if (!child->mm) goto nomem;
-        *child->mm=(AddressSpace){.refs=1,.root=VmmFork(p->root)};
+        *child->mm=(AddressSpace){.refs=1,.root=VmmFork(p->root),.imageSize=p->mm->imageSize};
         if (!child->mm->root || !MapCopy(child->mm,p->mm)) goto nomem;
         if ((flags&CLONE_PARENT_SETTID) && !VmmUserRange(p->root,r->ptid,4,1)) goto nomem;
     }
     child->root=child->mm->root;
-    enum { FRAME=512+8*8+2*8 };
+    enum { FRAME=ARCH_VECTOR_SIZE+8*8+2*8 };
     memcpy(child->block+KSTACK-FRAME,p->block+KSTACK-FRAME,FRAME);
     if (r->stack) *(uint64_t *)(child->block+KSTACK-8)=r->stack;
     if (flags&CLONE_FILES) {
@@ -1724,12 +1963,15 @@ int UserRun(void *image, size_t size, uint8_t *permissions, size_t entry, size_t
     p->shell = !caller && argv == shellArgs;
     // Use the file the loader opened. An arbitrary argv[0] cannot grant access.
     char resolved[256];
+    if (path && !FsResolvePath(path,p->executable)) p->executable[0]=0;
     p->setupClient = path && FsResolvePath(path, resolved) &&
                      !strcasecmp(resolved, "C:/usr/bin/SETUP.EXE");
     if (replacing && !UserUid() && path && FsResolvePath(path,resolved) &&
         (!strcasecmp(resolved,"C:/bin/sh.exe") ||
          !strcasecmp(resolved,"C:/bin/bash.exe"))) p->shell=1;
-    int rc = prepare(p, argv, replacing ? caller->execEnv : NULL, dynamic, dynBytes);
+    // Native launches have no parent environment. Preserve explicit execve environments.
+    char *consoleEnv[]={"TERM=edos-256color","COLORTERM=truecolor",NULL};
+    int rc = prepare(p, argv, replacing ? caller->execEnv : consoleEnv, dynamic, dynBytes);
     if (rc) {
         discard(p);
         return rc;

@@ -2,5 +2,6 @@
 #pragma once
 #include "isa_timer.h"
 
+uint64_t ArchRtcSeconds(void);
 uint64_t ArchTimerFrequency(void);
 static inline uint64_t ArchTimerRead(void) { return ReadTsc(); }

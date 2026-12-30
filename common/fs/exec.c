@@ -152,33 +152,29 @@ static int loadProgram(const char *path, char *const argv[], unsigned depth) {
 
     int err=FsAccess(path,1,0);
     if (err) { errno=err; return -1; }
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        return -1;
-    }
-
-    if (fgetc(f)=='#' && fgetc(f)=='!') {
+    // The normal file backend caches a whole file per open. Read the
+    // executable directly so it never needs two copies of the raw bytes.
+    FsDirEntry file;
+    if (!FsFindPath((const CHAR8 *)path,&file)) { errno=ENOENT; return -1; }
+    if (file.IsDirectory) { errno=EISDIR; return -1; }
+    size_t bytes=file.FileSize;
+    if (bytes<2 || bytes>EDOS_MAX_IMAGE) return -2;
+    uint8_t *raw=HeapTryAlloc(bytes);
+    if (!raw) return -3;
+    if (FsReadFile(&file,raw,bytes)!=bytes) { free(raw); return -2; }
+    if (raw[0]=='#' && raw[1]=='!') {
         char line[512];
-        int c;
-        unsigned n=0;
-        while ((c=fgetc(f))!=EOF && c!='\n' && c!='\r') {
-            if (!c || n==sizeof line-1) { fclose(f); return -2; }
-            line[n++]=(char)c;
+        size_t n=0;
+        while (n+2<bytes && raw[n+2]!='\n' && raw[n+2]!='\r') {
+            if (!raw[n+2] || n==sizeof line-1) { free(raw); return -2; }
+            line[n]=raw[n+2];
+            n++;
         }
         line[n]=0;
-        fclose(f);
+        free(raw);
         return script(line,path,argv,depth);
     }
-    fseek(f, 0, SEEK_END);
-    long fileSize = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (fileSize < (long)sizeof(EdosExecHeader) || fileSize > (128L<<20)) { fclose(f); return -2; }
-
-    uint8_t *raw = (uint8_t *)HeapTryAlloc((size_t)fileSize);
-    if (!raw) { fclose(f); return -3; }
-    size_t bytes = fread(raw, 1, (size_t)fileSize, f);
-    fclose(f);
-    if (bytes != (size_t)fileSize) { free(raw); return -2; }
+    if (bytes<sizeof(EdosExecHeader)) { free(raw); return -2; }
     OsApi api = {
         .Magic   = OS_API_MAGIC,
         .Print   = ApiPrint,
@@ -194,9 +190,7 @@ static int loadProgram(const char *path, char *const argv[], unsigned depth) {
     };
 
     if (((EdosExecHeader *)raw)->magic == EDOS_MAGIC) {
-        int rc = ExecEdosProgram(raw, bytes, argv, &api, path);
-        free(raw);
-        return rc;
+        return ExecEdosOwned(raw,bytes,argv,&api,path);
     }
 
     int rc = -2;
@@ -276,7 +270,10 @@ static int loadProgram(const char *path, char *const argv[], unsigned depth) {
             }
         }
     }
-    rc = UserRun(image, size, perm, opt->AddressOfEntryPoint, stack, NULL, 0, argv, &api, path);
+    uint32_t entry=opt->AddressOfEntryPoint;
+    free(raw);
+    raw=NULL;
+    rc = UserRun(image, size, perm, entry, stack, NULL, 0, argv, &api, path);
     image = perm = NULL; // ownership transferred to UserRun
 done:
     free(perm);

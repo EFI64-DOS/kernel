@@ -28,7 +28,8 @@ typedef struct _FsDirEntry {
     BOOLEAN IsCd;
     UINT32 uid, gid;
     UINT16 permissions, flags;
-    UINT64 EfsModified;
+    UINT32 EfsInodeNumber, EfsLinks;
+    UINT64 EfsModified, EfsCreated;
     char EfsPath[256]; // Volume-relative path for EFS file and directory operations
     UINT8 Drive; // DOS drive index, C = 2
     UINT64  DirEntryLba;    // Physical LBA of the 32-byte 8.3 directory entry
@@ -83,6 +84,8 @@ int FsSetOwnerMode(const char *path,int owner,int group,int mode);
 BOOLEAN FsCreateMode(const CHAR8 *path, BOOLEAN directory, FsDirEntry *out,unsigned mode);
 BOOLEAN FsCreatePath(const CHAR8 *Path, BOOLEAN IsDirectory, FsDirEntry *OutEntry);
 BOOLEAN FsWriteFile(FsDirEntry *Entry, const VOID *Buffer, UINT32 Size);
+int FsHardLink(const char *src,const char *dst);
+int FsSetMtime(const FsDirEntry *entry,UINT64 seconds);
 BOOLEAN FsTouch(const FsDirEntry *entry);
 BOOLEAN FsDeletePath(const CHAR8 *Path);
 BOOLEAN FsRenamePath(const CHAR8 *OldPath, const CHAR8 *NewPath);

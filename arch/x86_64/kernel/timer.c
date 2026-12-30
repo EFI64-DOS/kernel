@@ -32,3 +32,41 @@ uint64_t ArchTimerFrequency(void) {
     }
     return frequency;
 }
+
+// Read the RTC as UTC without changing the firmware clock. ClockInit runs
+// before IRQ workers start. Reject unstable snapshots and invalid BCD.
+static unsigned cmos(unsigned char index) {
+    unsigned char value;
+    __asm__ volatile("outb %0,$0x70" :: "a"(index));
+    __asm__ volatile("inb $0x71,%0" : "=a"(value));
+    return value;
+}
+static unsigned rtcField(unsigned raw,unsigned binary) {
+    if (binary) return raw;
+    if ((raw&15)>9 || (raw>>4)>9) return 255;
+    return (raw>>4)*10+(raw&15);
+}
+uint64_t ArchRtcSeconds(void) {
+    static const unsigned char days[]={31,28,31,30,31,30,31,31,30,31,30,31};
+    for (unsigned i=0;i<10000;i++) {
+        if (cmos(10)&128) continue;
+        unsigned mode=cmos(11),binary=mode&4;
+        unsigned s=cmos(0),min=rtcField(cmos(2),binary),hour=cmos(4);
+        unsigned d=rtcField(cmos(7),binary),m=rtcField(cmos(8),binary);
+        unsigned y=rtcField(cmos(9),binary);
+        if ((cmos(10)&128) || s!=cmos(0)) continue;
+        s=rtcField(s,binary);
+        unsigned h=rtcField(hour&127,binary);
+        if (!(mode&2)) {
+            if (!h || h>12) return 0;
+            h=h%12+(hour&128 ? 12 : 0);
+        }
+        if (s>=60 || min>=60 || h>=24 || y>99 || !m || m>12 ||
+            !d || d>days[m-1]+(m==2 && !(y%4))) return 0;
+        // Years 2000 through 2099, including leap day in 2000.
+        unsigned n=10957+365*y+(y+3)/4+d-1;
+        for (unsigned j=1;j<m;j++) n+=days[j-1]+(j==2 && !(y%4));
+        return ((uint64_t)n*24+h)*3600+min*60+s;
+    }
+    return 0;
+}

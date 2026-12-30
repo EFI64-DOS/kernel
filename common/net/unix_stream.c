@@ -2,6 +2,7 @@
 // Anonymous AF_UNIX stream pair with a synchronous kernel peer. The peer
 // sends one request, shuts down its write half and drains replies inline.
 #include "unix_stream.h"
+#include "edos_syscall.h"
 #include "heap.h"
 #undef const // EFI headers define const away.
 #include <stdint.h>
@@ -10,7 +11,8 @@
 #include <errno.h>
 
 typedef struct {
-    uint8_t bytes[4096];
+    uint8_t *bytes;
+    size_t capacity;
     size_t start,end;
     int shutdown;
 } Queue;
@@ -18,13 +20,14 @@ typedef struct {
 struct UnixStream {
     Queue rx[2];
     UnixSink sink;
+    uint8_t storage[];
 };
 
 static int sendLocal(UnixStream *s,unsigned side,const void *data,size_t len) {
     Queue *q=&s->rx[1-side];
     if (q->shutdown) { errno=EPIPE; return -1; }
     if (q->start==q->end) q->start=q->end=0;
-    if (len>sizeof q->bytes-q->end) len=sizeof q->bytes-q->end;
+    if (len>q->capacity-q->end) len=q->capacity-q->end;
     if (!len) { errno=EAGAIN; return -1; }
     memcpy(q->bytes+q->end,data,len);
     q->end+=len;
@@ -32,11 +35,15 @@ static int sendLocal(UnixStream *s,unsigned side,const void *data,size_t len) {
 }
 
 UnixStream *UnixPair(const void *request,size_t length,UnixSink sink) {
-    if (!length || length>sizeof ((Queue *)0)->bytes || !sink) { errno=EINVAL; return NULL; }
-    UnixStream *s=HeapTryAlloc(sizeof *s);
+    if (!length || length>OS_TLS_MAX_REQUEST || !sink) { errno=EINVAL; return NULL; }
+    UnixStream *s=HeapTryAlloc(sizeof *s+length+4096);
     if (!s) { errno=ENOMEM; return NULL; }
     memset(s,0,sizeof *s);
     s->sink=sink;
+    s->rx[0].bytes=s->storage;
+    s->rx[0].capacity=length;
+    s->rx[1].bytes=s->storage+length;
+    s->rx[1].capacity=4096;
     sendLocal(s,1,request,length);
     s->rx[0].shutdown=1;
     return s;

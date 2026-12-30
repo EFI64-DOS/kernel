@@ -1,4 +1,5 @@
 #include <asm/cpu.h>
+#include <asm/smp.h>
 #include "ip_stack.h"
 #include "proc.h"
 #include "net.h"
@@ -44,6 +45,7 @@ static void FatFlushThread(void *arg) {
         if (now-lastPoll>=10) {
             lastPoll=now;
             IpPoll();
+            NtpPoll();
             ProcNetworkPoll();
             UsbPoll();
         }
@@ -409,7 +411,21 @@ int ShellCommand(char *line) {
     return -1;
 }
 
+static int quietBoot;
+
+// Both firmware paths pass the selected menu entry's Commands array.
+// Apply options before heap, keyboard and CPU initialization can log.
+void KernelConsoleInit(const BootInfo *info) {
+    ConsoleInit(info);
+    if (!info || info->Magic!=BOOTINFO_MAGIC) return;
+    const BootCommands *startup=&info->Startup;
+    for (unsigned i=0; startup->count<=BOOT_LINES && i<startup->count; ++i)
+        if (!strncasecmp(startup->line[i],"quiet",sizeof "quiet")) quietBoot=1;
+    KlogBootConsole(!quietBoot);
+}
+
 static _Noreturn void shellPanic(const char *reason) {
+    KlogBootConsole(0);
     FsSerialPrintf("Kernel panic: /bin/sh.exe %s\n",reason);
     printf("\nKernel panic: /bin/sh.exe %s\n",reason);
     fflush(stdout);
@@ -424,26 +440,28 @@ int KernelShell(const BootInfo *info) {
 
     BOOLEAN cdBoot = info->BootDrivePartitionLba == BOOT_FROM_CDROM;
     BOOLEAN disks = DiskControllerInit();
-    if (disks) printf("Storage initialized (Bus=%d)\n", DiskGetActiveBus());
+    if (disks) FsSerialPrintf("Storage initialized (Bus=%d)\n", DiskGetActiveBus());
     BOOLEAN cdMounted = IsoMount(cdBoot);
     BOOLEAN diskMounted = FsMount(cdBoot, info->Startup.volumeId,
         (const void *)(((UINT64)info->Startup.mediaHigh<<32)|info->Startup.mediaLow),
         info->Startup.mediaSectors);
     if (diskMounted) {
         for (unsigned i=0; i<FsFatCount(); ++i)
-            printf("%c: %s volume mounted%s\n", 'C'+i, FsIsEfs(i+2) ? "EFS" : "FAT",
+            FsSerialPrintf("%c: %s volume mounted%s\n", 'C'+i, FsIsEfs(i+2) ? "EFS" : "FAT",
                    cdBoot && !i ? " (read-only)" : "");
     } else printf("WARNING: Failed to mount the system volume.\n");
     if (cdMounted)
-        printf("%c: ISO9660 CD-ROM mounted (read-only)\n", 'C' + FsFatCount());
+        FsSerialPrintf("%c: ISO9660 CD-ROM mounted (read-only)\n", 'C' + FsFatCount());
 
+    if (diskMounted) ClockPreferences();
     ThreadInit();
+    SmpInit(info);
     KbdStartWorker();
     if (diskMounted && (ioWorker=ThreadCreate(FatFlushThread, NULL, 65536)) < 0)
         printf("WARNING: FAT write-back thread unavailable.\n");
 
     IpBoot();
-    printf("Welcome to EFI64-DOS!\n\n");
+    FsSerialPrintf("Welcome to EFI64-DOS!\n");
 
     FsDirEntry shell;
     if (!diskMounted || !FsFindPath((const CHAR8 *)"C:/bin/sh.exe",&shell) || shell.IsDirectory)
@@ -454,9 +472,12 @@ int KernelShell(const BootInfo *info) {
     for (unsigned i=0; startup->count<=BOOT_LINES && i<startup->count; ++i) {
         memcpy(line,startup->line[i],sizeof line);
         line[sizeof line-1]=0;
+        if (!strcasecmp(line,"quiet")) continue;
         // Disk installation is a boot-menu action, never a shell command.
         if (!strcasecmp(line, "install") || !strcasecmp(line, "install-gui")) {
+            KlogBootConsole(0);
             RunInstaller(info->RuntimeServices != NULL, !strcasecmp(line, "install-gui"));
+            KlogBootConsole(!quietBoot);
             continue;
         }
         printf("%s\n",line);
@@ -467,6 +488,7 @@ int KernelShell(const BootInfo *info) {
 
     FsSerialPrintf("Starting /bin/RUNIT.EXE as PID 1\n");
     int rc=UserStartInit();
+    KlogBootConsole(0);
     FsSerialPrintf("Kernel panic: runit failed or exited (%d)\n",rc);
     printf("Kernel panic: /bin/RUNIT.EXE failed or exited (%d)\n",rc);
     ArchHalt();

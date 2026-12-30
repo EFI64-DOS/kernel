@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-or-later
 #pragma once
 #include <stdint.h>
+#include <asm/vector.h>
 
 enum { ARCH_GATE_SIZE = 16, ARCH_ENTRY_SPACE = 40 }; // return PC and shadow space
 typedef struct {
-    _Alignas(16) unsigned char fx[512];
+    _Alignas(16) unsigned char fx[ARCH_VECTOR_SIZE];
     uint64_t frame[22]; // r15..rax, vector, error, RIP, CS, flags, RSP, SS
     uint32_t mask;
     int error;

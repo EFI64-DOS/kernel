@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-or-later
 #include <asm/cpu.h>
 #include "proc.h"
+#include <asm/smp.h>
 #include "mapping.h"
 #include "clock.h"
 #include "disk_controller.h"
 #include "fs.h"
+#include "font.h"
 #include "heap.h"
 #include <errno.h>
 #include <stdio.h>
@@ -14,7 +16,7 @@
 #include <time.h>
 #include <unistd.h>
 
-static const char *const globalFiles[]={"uptime","loadavg","stat","meminfo","kmsg","self",NULL};
+static const char *const globalFiles[]={"cpuinfo","uptime","loadavg","stat","meminfo","kmsg","self",NULL};
 static const char *const processFiles[]={"comm","cmdline","status","stat",NULL};
 static volatile uint64_t userTicks, systemTicks, idleTicks;
 static volatile unsigned load[3];
@@ -26,10 +28,12 @@ void ProcNetworkPoll(void) { ++networkPolls; }
 
 // Sample at PIT frequency. A CPU waiting in a polling syscall with no
 // runnable users is idle from the native scheduler's point of view.
-void ProcTick(int user) {
+void ProcTick(int user,unsigned busyPeers) {
     static unsigned elapsed;
     static const unsigned decay[]={1083,218,73}; // Q16: 1-exp(-1/(60,300,900))
     unsigned ready=UserRunnable();
+    userTicks+=busyPeers;
+    idleTicks+=SmpCount()-1-busyPeers;
     if (user) {
         UserSample();
         userTicks++;
@@ -90,12 +94,18 @@ int ProcList(const char *full,char *out,unsigned capacity) {
 }
 
 #define DECIMAL(x) ((x)/100),((x)%100)
-int ProcRead(const char *full,char buf[PROC_BUFSIZE]) {
+int ProcRead(const char *full,char buf[PROC_BUFSIZE],const char **source) {
+    if (source) *source=buf;
     ProcInfo p;
     const char *leaf=lookup(full,&p);
     if (!leaf) return error(ENOENT);
     if (!*leaf) return error(EISDIR);
     if (!p.pid) {
+        if (!strcmp(leaf,"cpuinfo")) {
+            const char *info=SmpInfo();
+            if (source) *source=info;
+            return strlen(info);
+        }
         if (!strcmp(leaf,"kmsg")) return KlogSnapshot(NULL);
         if (!strcmp(leaf,"meminfo")) {
             size_t total,available;
@@ -161,16 +171,36 @@ static void append(char c) {
     startLine=c=='\n';
 }
 
-void KlogWrite(const char *text) {
+static int bootConsole;
+
+void KlogBootConsole(int enabled) {
+    bootConsole=enabled;
+}
+
+int KlogWrite(const char *text) {
     char stamp[32];
     unsigned ms=ClockUptimeMs();
     snprintf(stamp,sizeof stamp,"[%u.%03u] ",ms/1000,ms%1000);
     uintptr_t flags = ArchIrqSave();
+    unsigned first=head;
+    int display=bootConsole;
     while (*text) {
         if (startLine) for (char *s=stamp;*s;s++) append(*s);
         append(*text++);
     }
+    unsigned end=head;
     ArchIrqRestore(flags);
+
+    // Mirror just the newly appended bytes, including the ring's timestamps.
+    // Keep framebuffer scrolling out of the ring critical section.
+    if (display) {
+        if (end<first) {
+            ConsoleWrite(ring+first,sizeof ring-first);
+            first=0;
+        }
+        if (end>first) ConsoleWrite(ring+first,end-first);
+    }
+    return display;
 }
 
 int KlogSnapshot(char *out) {

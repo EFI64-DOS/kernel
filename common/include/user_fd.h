@@ -8,6 +8,10 @@ typedef struct {
     int flags;
 } UserFd;
 
+int FdRecordLock(UserFd *,unsigned,unsigned,OsRecordLock *,int);
+void FdMoveLocks(UserFd *from,UserFd *to);
+int FdInet(UserFd *,unsigned,OsInet *);
+int FdDevice(UserFd *table,uintptr_t fd,int *mode);
 int FdIsConsole(UserFd *table,int fd);
 int FdUnixPair(UserFd *,const void *,size_t,UnixSink);
 int FdInit(UserFd *table);

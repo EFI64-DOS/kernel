@@ -223,6 +223,23 @@ int VmmUserRange(uint64_t root, uint64_t va, size_t size, int write) {
     return 1;
 }
 
+// Copy from a non-current address space without switching CR3. No yield
+// between validation and copying through the supervisor identity map.
+int VmmReadUser(uint64_t root,void *dest,uint64_t src,size_t size) {
+    if (!VmmUserRange(root,src,size,0)) return 0;
+    unsigned char *out=dest;
+    while (size) {
+        size_t offset=src&PAGE_MASK_4K,n=4096-offset;
+        if (n>size) n=size;
+        uint64_t frame=*leaf(root,src,0)&ADDRESS;
+        memcpy(out,(void *)(frame+offset),n);
+        out+=n;
+        src+=n;
+        size-=n;
+    }
+    return 1;
+}
+
 static void destroyTable(uint64_t entry, int level) {
     if (!(entry & PRESENT))
         return;
@@ -243,13 +260,21 @@ void VmmDestroy(uint64_t root) {
     VmmFree((void *)root);
 }
 
-// The lower gigabyte contains the gates, image, legacy heap and video.
-// Leave the top gigabyte for the original stack and its guard.
+// The lower gigabyte contains the gates, image and video.
+// The growable heap, stack and guard live above mmap.
 #include "mapping.h"
+#include "dev.h"
+#include "kdriver.h"
+#include "tty.h"
+#include <fcntl.h>
+// SHARED without MANAGED marks borrowed device pages. The driver
+// or console owns the underlying memory. Bit 52 is software-only.
+#define DEVICE_RO (1ull<<52)
 #include <sys/mman.h>
 #include <errno.h>
-#define MAP_LOW (USER_BASE+(1ull<<30))
-#define MAP_HIGH (USER_END-(1ull<<30))
+// Low 2 GiB: executable and PC-relative imports. Next GiB: video.
+#define MAP_LOW (USER_BASE+(3ull<<30))
+#define MAP_HIGH USER_HEAP_BASE
 #define DIRTY 64ull
 struct MappingFile {
     MappingFile *next;
@@ -302,7 +327,7 @@ static int validProt(int prot) {
 
 static int syncFile(MappingFile *f) {
     uint64_t *pte=leaf(f->root,f->va,0);
-    if (!f->fd.flags || !pte || !(*pte&SHARED)) return 0;
+    if (!f->fd.flags || !pte || !(*pte&MANAGED) || !(*pte&SHARED)) return 0;
     if (!(*pte&DIRTY)) return 0;
     int error=FdPage(&f->fd,(void *)(*pte&ADDRESS),f->offset,1);
     if (!error) { *pte&=~DIRTY; flush(f->root,f->va); }
@@ -337,8 +362,8 @@ static int eraseRange(AddressSpace *mm,uint64_t *table,int shift,
         uint64_t *e=table+((start>>shift)&511);
         if (*e&PRESENT) {
             if (shift==12) {
-                if (!pruneOnly && (*e&MANAGED)) {
-                    PmmRelease(*e&ADDRESS);
+                if (!pruneOnly && (*e&(MANAGED|SHARED))) {
+                    if (*e&MANAGED) PmmRelease(*e&ADDRESS);
                     *e=0;
                     mm->bytes-=4096;
                     flush(mm->root,start);
@@ -375,7 +400,9 @@ int MapChange(AddressSpace *mm,int op,uintptr_t a,size_t n,int arg) {
     if (op!=SYS_MUNMAP) {
         for (uintptr_t v=a;v<end;v+=4096) {
             uint64_t *e=leaf(mm->root,v,0);
-            if (!e || !(*e&MANAGED)) return ENOMEM;
+            if (!e || !(*e&(MANAGED|SHARED))) return ENOMEM;
+            if (op==SYS_MPROTECT && !(*e&MANAGED) &&
+                ((arg&PROT_EXEC) || ((arg&PROT_WRITE) && (*e&DEVICE_RO)))) return EACCES;
         }
     }
     for (MappingFile *f=mm->files;f;f=f->next) {
@@ -422,7 +449,7 @@ static uintptr_t hole(uint64_t root,uintptr_t base,size_t n,int fixed) {
     return 0;
 }
 
-intptr_t MapCreate(AddressSpace *mm,UserFd *files,const OsMap *r) {
+intptr_t MapCreate(AddressSpace *mm,UserFd *files,const OsMap *r,const OsFramebuffer *fb) {
     int flags=r->flags,shared=flags&MAP_SHARED;
     int fixed=flags&(MAP_FIXED|MAP_FIXED_NOREPLACE);
     uintptr_t a=r->addr;
@@ -439,8 +466,48 @@ intptr_t MapCreate(AddressSpace *mm,UserFd *files,const OsMap *r) {
         if (!a) a=hole(mm->root,MAP_LOW,n,0);
         if (!a) return -ENOMEM;
     }
+    int mode;
+    int node=(flags&MAP_ANON) ? DEV_NONE : FdDevice(files,r->fd,&mode);
+    if (node==DEV_FB) {
+        uintptr_t pixels=(uintptr_t)fb->pixels;
+        size_t bytes=(size_t)fb->stride*fb->height*4;
+        if (!pixels || (pixels&4095)) return -ENODEV;
+        if (!shared || (size_t)r->offset>bytes || r->length>bytes-r->offset) return -EINVAL;
+        if (n>bytes-r->offset && !ConsoleOwnsBuffer(fb->pixels)) return -EINVAL;
+        if (mode==O_WRONLY || (r->prot&PROT_EXEC) ||
+            ((r->prot&PROT_WRITE) && mode!=O_RDWR)) return -EACCES;
+        for (size_t i=0;i<n;i+=4096) {
+            if (!leaf(mm->root,a+i,1)) {
+                erase(mm,a,a+n,0,1);
+                return -ENOMEM;
+            }
+        }
+        if (fixed) {
+            int err=MapChange(mm,SYS_MUNMAP,a,n,1);
+            if (err) { erase(mm,a,a+n,0,1); return -err; }
+        }
+        uint64_t bits=PRESENT|SHARED|(mode==O_RDWR?0:DEVICE_RO);
+        for (size_t i=0;i<n;i+=4096) {
+            *leaf(mm->root,a+i,0)=protection((pixels+r->offset+i)|bits,r->prot);
+            flush(mm->root,a+i);
+        }
+        mm->bytes+=n;
+        return a;
+    }
     UserFd fd={0};
-    if (!(flags&MAP_ANON)) {
+    uintptr_t borrowed=0;
+    if (node>=DEV_DRIVER) {
+        if (!shared || r->offset>INT64_MAX-n) return -EINVAL;
+        if (mode==O_WRONLY || (r->prot&PROT_EXEC) ||
+            ((r->prot&PROT_WRITE) && mode!=O_RDWR)) return -EACCES;
+        borrowed=(uintptr_t)DriverMap(node,r->length,r->prot,r->offset);
+        if (!borrowed) return -ENODEV;
+        // The mapping owns a description reference per page, including
+        // after fork and partial unmaps. Never write these pages to disk.
+        fd=files[r->fd];
+        fd.flags=(mode==O_RDWR && (r->prot&PROT_WRITE));
+        FdRetain(&fd);
+    } else if (!(flags&MAP_ANON)) {
         if (n>INT32_MAX || r->offset>INT32_MAX-n) return -EOVERFLOW;
         int err=FdBacking(files,r->fd,&fd);
         if (err) return -err;
@@ -462,6 +529,10 @@ intptr_t MapCreate(AddressSpace *mm,UserFd *files,const OsMap *r) {
             *f=(MappingFile){pending,fd,a+i,r->offset+i};
             FdRetain(&f->fd);
             pending=f;
+            if (borrowed) {
+                frames[count++]=borrowed+i;
+                continue;
+            }
             for (MappingFile *old=*chain(fd.file);old;old=old->other)
                 if (old->fd.file==fd.file && old->offset==f->offset) {
                     pa=*leaf(old->root,old->va,0)&ADDRESS;
@@ -481,7 +552,8 @@ intptr_t MapCreate(AddressSpace *mm,UserFd *files,const OsMap *r) {
     if (fixed && (err=MapChange(mm,SYS_MUNMAP,a,n,1))) goto fail;
     for (size_t i=0;i<count;i++) {
         uintptr_t v=a+i*4096;
-        *leaf(mm->root,v,0)=protection(frames[i]|PRESENT|MANAGED|(shared?SHARED:0),r->prot);
+        uint64_t ownership=borrowed ? (fd.flags ? 0 : DEVICE_RO) : MANAGED;
+        *leaf(mm->root,v,0)=protection(frames[i]|PRESENT|ownership|(shared?SHARED:0),r->prot);
         flush(mm->root,v);
     }
     mm->bytes+=n;
@@ -495,7 +567,7 @@ intptr_t MapCreate(AddressSpace *mm,UserFd *files,const OsMap *r) {
     return a;
 fail:
     erase(mm,a,a+n,0,1);
-    while (count) PmmRelease(frames[--count]);
+    while (!borrowed && count) PmmRelease(frames[--count]);
     free(frames);
     while (pending) {
         MappingFile *f=pending;

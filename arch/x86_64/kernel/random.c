@@ -7,11 +7,11 @@
 
 // Both nodes use hardware output. Never replace unavailable entropy with
 // a timer or a deterministic PRNG. Bound the work per read for large buffers.
+extern int VirtioRandom(void *,size_t);
 int DevRandom(void *buf,size_t len) {
     unsigned a,b,c,d;
     if (!__get_cpuid(1,&a,&b,&c,&d) || !(c & (1u<<30))) {
-        errno=ENODEV;
-        return -1;
+        return VirtioRandom(buf,len);
     }
     if (len>4096) len=4096;
     size_t done=0;

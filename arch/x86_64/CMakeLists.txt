@@ -15,3 +15,12 @@ target_link_options(KERNEL.EXE PRIVATE
         -base:0x200000
         -fixed:no
 )
+
+find_program(AP_NASM nasm REQUIRED)
+set(ap_object "${CMAKE_CURRENT_BINARY_DIR}/start_ap.obj")
+add_custom_command(OUTPUT "${ap_object}"
+    COMMAND "${AP_NASM}" -f win64 "${CMAKE_CURRENT_SOURCE_DIR}/kernel/start_ap.asm" -o "${ap_object}"
+    DEPENDS kernel/start_ap.asm VERBATIM)
+target_sources(KERNEL.EXE PRIVATE kernel/smp.c kernel/features.c "${ap_object}")
+add_custom_target(ap-trampoline DEPENDS "${ap_object}")
+add_dependencies(KERNEL.EXE ap-trampoline)

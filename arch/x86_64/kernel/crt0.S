@@ -1,6 +1,6 @@
 .text
 .global KernelMain
-.extern ConsoleInit
+.extern KernelConsoleInit
 .extern HeapInit
 .extern KbdInit
 .extern ExceptionInstall
@@ -86,7 +86,7 @@ KernelMain:
     movq  %rcx, %r12           # Save BootInfo*
 
     movq  %r12, %rcx
-    call  ConsoleInit
+    call  KernelConsoleInit
 
     movq  %r12, %rcx
     call  HeapInit

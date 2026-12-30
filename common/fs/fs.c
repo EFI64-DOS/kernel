@@ -1513,8 +1513,11 @@ static UINT32 ParseDirSector(
 static BOOLEAN EfsEntry(const char *path, FsDirEntry *out) {
     EfsInode inode;
     Efs *fs = PathFs(path);
-    if (efs_stat(fs, path, &inode) || inode.size_bytes > UINT32_MAX) return FALSE;
+    uint32_t id;
+    if (efs_stat_id(fs, path, &inode, &id) || inode.size_bytes > UINT32_MAX) return FALSE;
     memset(out, 0, sizeof(*out));
+    out->EfsInodeNumber = id;
+    out->EfsLinks=1+inode.extra_links;
     out->Drive = 2 + (volume - volumes);
     out->IsDirectory = inode.mode == EFS_DIR;
     out->Attributes = out->IsDirectory ? 0x10 : 0x20;
@@ -1529,6 +1532,7 @@ static BOOLEAN EfsEntry(const char *path, FsDirEntry *out) {
         !strcasecmp(path,"/etc/passwd") ? 0600 :
         out->IsDirectory || (dot && !strcasecmp(dot,".exe")) ? 0755 : 0644;
     out->EfsModified = inode.modified_ts;
+    out->EfsCreated = inode.created_ts;
     strcpy(out->EfsPath, path);
     const char *leaf = strrchr(path, '/');
     leaf = leaf && leaf[1] ? leaf + 1 : path;
@@ -2155,6 +2159,35 @@ fail:
     free(clusters);
     return FALSE;
 }
+int FsHardLink(const char *src,const char *dst) {
+    if (src[0]!=dst[0]) return EXDEV;
+    if (!SelectVolume(src[0]-'A')) return EROFS;
+    Efs *fs=PathFs(src+2);
+    if (fs!=PathFs(dst+2)) return EXDEV;
+    if (!fs) return ENOTSUP;
+    FsDirEntry e;
+    if (!EfsEntry(src+2,&e)) return ENOENT;
+    if (e.IsDirectory || (UserUid() && UserUid()!=e.uid)) return EPERM;
+    int rc=efs_link(fs,src+2,dst+2);
+    switch (rc) {
+    case EFS_OK: return 0;
+    case EFS_EXISTS: return EEXIST;
+    case EFS_READONLY: return EPERM;
+    case EFS_FULL: return ENOSPC;
+    case EFS_NAMETOOLONG: return ENAMETOOLONG;
+    default: return EIO;
+    }
+}
+
+int FsSetMtime(const FsDirEntry *entry,UINT64 seconds) {
+    if (!SelectVolume(entry->Drive)) return EIO;
+    Efs *fs=PathFs(entry->EfsPath);
+    if (!fs) return ENOTSUP;
+    if (UserUid() && UserUid()!=entry->uid) return EPERM;
+    if (entry->flags&EFS_IMMUTABLE) return EPERM;
+    return efs_set_mtime(fs,entry->EfsPath,seconds) ? EIO : 0;
+}
+
 BOOLEAN FsTouch(const FsDirEntry *entry) {
     if (!SelectVolume(entry->Drive)) return FALSE;
     Efs *fs = PathFs(entry->EfsPath);

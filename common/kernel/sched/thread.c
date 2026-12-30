@@ -1,5 +1,6 @@
 #include <asm/context.h>
 #include <asm/cpu.h>
+#include <asm/smp.h>
 #include "user.h"
 #include "thread.h"
 #include "heap.h"
@@ -20,6 +21,8 @@ typedef struct {
     unsigned tty, sliceTicks;
     ThreadState state;
     uint64_t   *sp;
+    uint64_t *userFrame,fs,gs,faultAddress;
+    void *fx;
     uint8_t    *stackBase;
     uint64_t   *interruptedSp;
     void      (*callback)(void);
@@ -153,9 +156,49 @@ unsigned ThreadCount(void) {
 }
 
 // The PIT runs at 250 Hz. Only calls from a saved CPL3 IRQ frame count.
-void ThreadUserTick(void) {
+void ThreadUserTick(uint64_t *frame,void *fx) {
     KThread *thread = &gThreads[gCurrentThread];
-    if (++thread->sliceTicks >= UserQuantum()) ThreadYield();
+    if (++thread->sliceTicks < UserQuantum()) return;
+    thread->userFrame=frame;
+    thread->fx=fx;
+    UserTls(&thread->fs,&thread->gs);
+    ThreadYield();
+    thread->userFrame=NULL;
+    // Faults from the other CPU follow the same COW and signal path as
+    // local faults, with CR2 captured before switching back to kernel CR3.
+    if(frame[-1]<32) UserFault(frame[-1],frame[0],frame[1],thread->faultAddress);
+    if(frame[-1]==241 && (frame[4]<USER_BASE || frame[4]>=USER_END))
+        UserFault(13,0,frame[1],0);
+}
+
+// The BSP samples before any scheduling or exit can change the owners.
+static UserProcess *owners[SMP_LIMIT];
+unsigned ThreadSamplePeers(unsigned mask) {
+    unsigned busy=0;
+    while(mask) {
+        unsigned cpu=__builtin_ctz(mask);
+        mask&=mask-1;
+        UserSamplePeer(owners[cpu]);
+        busy++;
+    }
+    return busy;
+}
+
+// Only lend complete preempted user contexts. All CPUs leave their
+// borrowed CR3 before the BSP handles a trap or modifies the run queue.
+void ThreadParallel(void) {
+    unsigned available=SmpMask() & ~1u;
+    for(int i=1;available && i<MAX_THREADS;i++) {
+        KThread *peer=&gThreads[(gCurrentThread+i)%MAX_THREADS];
+        if(peer->state!=THREAD_READY || !peer->userFrame) continue;
+        if(peer->userFrame[-1]!=32 && peer->userFrame[-1]!=240) continue;
+        unsigned allowed=available & UserParallel(peer->space.process);
+        if(!allowed) continue;
+        unsigned cpu=__builtin_ctz(allowed);
+        available&=~(1u<<cpu);
+        owners[cpu]=peer->space.process;
+        SmpRun(cpu,peer->space.root,peer->fs,peer->gs,peer->userFrame,peer->fx,&peer->faultAddress);
+    }
 }
 
 void ThreadYield(void) {

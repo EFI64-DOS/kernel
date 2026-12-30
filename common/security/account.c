@@ -57,7 +57,8 @@ static int load(Table *t,const char *path,int secret) {
     FsDirEntry file;
     if (!FsFindPath((CHAR8 *)path,&file)) return ENOENT;
     if (file.uid || file.IsDirectory || file.FileSize>LIMIT ||
-        (file.permissions!=0600 && (secret || file.permissions!=0644))) return EPERM;
+        (secret==2 ? file.permissions!=0440 && file.permissions!=0600 :
+         file.permissions!=0600 && (secret || file.permissions!=0644))) return EPERM;
     t->len=file.FileSize;
     if (FsReadFile(&file,(UINT8 *)t->data,t->len)!=t->len ||
         memchr(t->data,0,t->len)) return EIO;
@@ -104,6 +105,14 @@ static int derive(char out[65],const char *salt,const char *password) {
     return 0;
 }
 
+void AccountEncode(char encoded[160],const char *password,const unsigned char bytes[16]) {
+    char salt[33],hash[65];
+    hex(salt,bytes,16);
+    derive(hash,salt,password);
+    snprintf(encoded,160,"$pbkdf2-sha256$%u$%s$%s",ROUNDS,salt,hash);
+    SecureClear(hash,sizeof hash);
+}
+
 static int different(const char *a,const char *b,size_t n) {
     volatile unsigned diff=0;
     while (n--) diff|=(unsigned char)*a++ ^ (unsigned char)*b++;
@@ -136,7 +145,7 @@ typedef struct {
 int PamPolicy(unsigned op,const OsAccount *a);
 
 static int pamAccount(Transaction *t) {
-    if (t->op==ACCOUNT_PROFILE) return 0;
+    if (t->op==ACCOUNT_PROFILE || (t->op==ACCOUNT_SU && !UserUid())) return 0;
     if (!UserUid() && t->op>=ACCOUNT_CHANGE) {
         if (t->op==ACCOUNT_CHANGE_EXPIRED && isexpired(t->pw,t->sp)!=1) return EINVAL;
         return 0;
@@ -269,16 +278,13 @@ static int update(Accounts *db,OsAccount *a,unsigned op,int create,int legacy) {
     } else if (op!=ACCOUNT_ADD_LOCKED) {
         const char *password=op<=ACCOUNT_SU?a->password:a->replacement;
         unsigned char bytes[16];
-        char salt[33],hash[65];
         if (!*password) return EINVAL;
         if (DevRandom(bytes,sizeof bytes)!=sizeof bytes) {
             // An authenticated legacy login may precede availability of
             // entropy. Defer rehashing, never create a weak new verifier.
             return op<=ACCOUNT_SU ? 0:ENODEV;
         }
-        hex(salt,bytes,sizeof bytes);
-        if ((rc=derive(hash,salt,password))) return rc;
-        snprintf(encoded,sizeof encoded,"$pbkdf2-sha256$%u$%s$%s",ROUNDS,salt,hash);
+        AccountEncode(encoded,password,bytes);
         sp.sp_pwdp=encoded;
         sp.sp_lstchg=shadowDay();
     }
@@ -296,6 +302,49 @@ static int update(Accounts *db,OsAccount *a,unsigned op,int create,int legacy) {
     return rc;
 }
 
+// The supported sudoers policy grants unrestricted root commands to admin.
+// Parse in the kernel so a caller cannot forge a userland policy result.
+static int adminPolicy(Table *t,const char *name) {
+    int rc=load(t,"C:/etc/group",0);
+    if (rc) return rc;
+    int found=0,member=0;
+    char *next;
+    for (char *line=t->data;line;line=next) {
+        next=stpsep(line,"\n");
+        if (strncmp(line,"admin:",6)) continue;
+        if (found++) return EINVAL;
+        char *members=stpsep(line+6,":");
+        if (!members || !(members=stpsep(members,":"))) return EINVAL;
+        stpsep(members,"\r");
+        while (members) {
+            char *rest=stpsep(members,",");
+            if (!strcmp(members,name)) member=1;
+            members=rest;
+        }
+    }
+    if (!member) return EACCES;
+    rc=load(t,"C:/etc/sudoers",2);
+    if (rc) return rc;
+    int allow=0;
+    for (char *line=t->data;line;line=next) {
+        next=stpsep(line,"\n");
+        line+=strspn(line," \t");
+        if (!*line || *line=='#') continue;
+        char *fields[5];
+        unsigned n=0;
+        while (*line && n<5) {
+            fields[n++]=line;
+            line+=strcspn(line," \t\r");
+            if (*line) { *line++=0; line+=strspn(line," \t\r"); }
+        }
+        if (n!=3 || (strcmp(fields[1],"ALL=(ALL:ALL)") && strcmp(fields[1],"ALL=(ALL)")) ||
+            strcmp(fields[2],"ALL")) return EINVAL;
+        if (!strcmp(fields[0],"%admin")) allow=1;
+        else if (strcmp(fields[0],"root")) return EINVAL;
+    }
+    return allow ? 0 : EACCES;
+}
+
 static int processAccount(unsigned op,OsAccount *a) {
     if (op==ACCOUNT_PROFILE) {
         memset(a,0,sizeof *a);
@@ -306,7 +355,7 @@ static int processAccount(unsigned op,OsAccount *a) {
     } else if (op>ACCOUNT_LAST || !*a->name || !memchr(a->name,0,sizeof a->name) ||
         !memchr(a->password,0,sizeof a->password) || !memchr(a->replacement,0,sizeof a->replacement) ||
         strpbrk(a->name,":\n\r/\\")) return EINVAL;
-    if (op>=ACCOUNT_CREATE && op!=ACCOUNT_PROFILE && op!=ACCOUNT_CHANGE_EXPIRED && UserUid()) return EPERM;
+    if (op>=ACCOUNT_CREATE && op!=ACCOUNT_SUDO && op!=ACCOUNT_PROFILE && op!=ACCOUNT_CHANGE_EXPIRED && UserUid()) return EPERM;
     int create=op==ACCOUNT_CREATE || op==ACCOUNT_ADD_LOCKED;
     if (!FsIsEfs(2)) return EROFS;
     FsDirEntry entry;
@@ -325,7 +374,18 @@ static int processAccount(unsigned op,OsAccount *a) {
         else if (strncmp(colon,":x:",3)) { legacy=1; rc=convert(db); }
         else rc=load(&db->secrets,"C:/etc/shadow",1);
     }
-    if (!rc) rc=update(db,a,op,create,legacy);
+    if (!rc && op==ACCOUNT_SUDO) {
+        // Bind the supplied password to the real caller, never to argv or USER.
+        struct passwd pw;
+        char row[512];
+        rc=lookup(db,a,ACCOUNT_PROFILE,0,&pw,row);
+        if (!rc) rc=update(db,a,ACCOUNT_LOGIN,0,legacy);
+        if (!rc) rc=adminPolicy(&db->users,a->name);
+        if (!rc) {
+            a->uid=a->gid=0;
+            strcpy(a->name,"root");
+        }
+    } else if (!rc) rc=update(db,a,op,create,legacy);
     SecureClear(db,sizeof *db);
     free(db);
     return rc;

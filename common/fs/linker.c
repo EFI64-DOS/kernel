@@ -14,8 +14,7 @@
 #include <stdio.h>
 
 #define MAX_LIBS 24
-#define LIB_LOW (USER_BASE + (80ull<<20))
-#define LIB_HIGH (USER_BASE + (240ull<<20))
+#define LIB_HIGH (USER_BASE + (2ull<<30))
 #define GLOBAL_HANDLE 1
 enum { LAZY=1, NOW=2, NOLOAD=4, GLOBAL=256, NODELETE=4096 };
 // Export tables are immutable and contain RVAs. Reuse an exact match
@@ -266,8 +265,9 @@ static int bindImage(AddressSpace *mm,const EdosDynamic *d,void *image,size_t by
     return 0;
 }
 
-static uintptr_t reserve(LinkMap *map,size_t size) {
-    uintptr_t base=LIB_LOW;
+static uintptr_t reserve(AddressSpace *mm,size_t size) {
+    LinkMap *map=mm->modules;
+    uintptr_t base=USER_IMAGE+mm->imageSize;
     for (;;) {
         if (size>LIB_HIGH-base) return 0;
         unsigned i;
@@ -295,7 +295,7 @@ static int mapLibrary(AddressSpace *mm,Module *m,const EdosExecHeader *h,size_t 
     int err=parse(d,bytes-end,h->mem_size,&m->symbols);
     if (err) return err;
     m->size=PAGE_ROUND(h->mem_size);
-    m->base=reserve(mm->modules,m->size);
+    m->base=reserve(mm,m->size);
     if (!m->base) return ENOMEM;
     uint8_t *image=VmmAllocate(m->size);
     if (!image) return ENOMEM;

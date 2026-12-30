@@ -18,7 +18,14 @@ release them. See [network time](https://github.com/EFI64-DOS/system#network-tim
 for shell configuration.
 
 The sibling [lwIP port](https://github.com/EFI64-DOS/lwip) handles DHCP, DNS
-and IPv4. Run `ntp pool.ntp.org` to use DHCP, resolve the hostname
+and IPv4. The kernel initializes UTC from the RTC and the saved manual
+correction. The I/O worker starts an asynchronous SNTP query after link
+and address acquisition, including reconnection and address changes.
+It reads `ntp_server` from `/etc/preferences.conf` at boot and defaults to
+`pool.ntp.org`. DNS and UDP timeouts leave the current clock intact.
+The local UTC offset affects user-space conversions only.
+
+Run `ntp pool.ntp.org` to use DHCP, resolve the hostname
 and synchronize. Kernel callers can use [NtpQueryHost](common/include/ntp.h) for a
 UTC sample or `NtpQuery` for explicit IPv4 settings. Both return zero on
 success or a negative errno and leave the clock unchanged. Serialize access
@@ -114,12 +121,34 @@ The separately licensed data in `common/include/console_glyphs.h` is an ASCII bi
 4. **Verification.** Run the [opt-in probes](https://github.com/EFI64-DOS/test#ring-3-checks)
    with NX enabled. Serial logs show RIP and CR2 as 64-bit hexadecimal values.
 
-This first implementation requires one CPU, four-level paging, an
+This implementation requires four-level paging, an
 identity-mapped boot heap and SYSCALL support. Stack guards are unmapped.
 Data and stacks use NX when available. PE images need page-aligned sections,
 no writable code and DIR64 relocations if rebased. Native apps still share
 the filesystem. Each Ring 3 thread gets two 250 Hz PIT ticks (8 ms) per slice. Kernel code
 still yields cooperatively. There are no CPU quotas.
+
+The x86-64 scheduler can run user threads across address spaces on up to
+32 homogeneous logical CPUs. It discovers enabled xAPIC IDs from the ACPI
+MADT, with a QEMU TCG fallback. Each secondary CPU gets a private TSS,
+stack, GDT and syscall entry. The boot CPU recalls all workers on kernel
+entry and waits for them to leave their user address spaces before changing
+mappings. Syscalls and faults are serviced on the boot CPU. Machines with
+x2APIC enabled, unsupported topology or no usable low startup page use
+time slicing. CPU 0 is required in all affinity masks.
+
+Read `/proc/cpuinfo` for online CPU IDs and feature flags. PIT sampling
+accounts for active and idle secondary CPUs in `/proc/stat`. Where supported,
+the kernel enables AVX and saves the upper halves of YMM0–15 across traps,
+syscalls, fork and signals. RDTSCP returns the logical CPU ID in ECX.
+Build `SMP.EXE` from the opt-in SDK project in `tests/` to exercise affinity,
+worker execution, TLS and vector state on QEMU with `-cpu max -smp 4`.
+The optional THREADS.EXE probe prints the worker APIC ID mask and exercises
+heap growth, TLS, synchronization, fork handlers and fault containment.
+
+User heaps grow in page increments in a 64 GiB virtual range between mmap
+and the stack reservation. Physical memory limits still apply. A smaller
+per-application cap can be selected with EFI64DOS_HEAP_SIZE.
 
 [Virtual terminals](common/kernel/tty.c) start on demand with Ctrl-Alt-F1 through
 Ctrl-Alt-F12. Each owns a framebuffer, keyboard state and foreground
@@ -155,6 +184,11 @@ the calling process and names that would be truncated.
 `FsSerialPrintf` and `kprintf` append to a 64 KiB circular buffer. Each
 `/proc/kmsg` open takes a snapshot. `dmesg -c` prints it and requests a
 root-only clear. Timestamps use monotonic milliseconds from clock startup.
+
+The boot console mirrors new ring entries until the first successful
+tty1 claim by runit. The mirror pauses during Setup. A standalone `quiet`
+string in the selected `blcfg.plist` entry's `Commands` array disables
+mirroring for that boot without clearing the ring or disabling serial output.
 
 The controller caches 256 4 KiB blocks by disk and LBA. Sector validity masks
 permit short reads at the end of the disk. A write invalidates all overlapping

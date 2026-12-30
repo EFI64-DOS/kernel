@@ -17,6 +17,8 @@ void TtyBind(unsigned tty);
 int ConsoleAllocate(unsigned tty);
 void ConsoleBind(unsigned tty);
 void ConsolePresent(unsigned tty);
+int ConsoleHasFramebuffer(void);
+int ConsoleOwnsBuffer(const volatile void *pixels);
 unsigned ConsoleDimensions(void);
 int ConsoleDamage(unsigned x,unsigned y,unsigned w,unsigned h);
 void FsThreadDrop(int id);

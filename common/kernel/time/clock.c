@@ -7,6 +7,9 @@
 #include <unistd.h>
 #include "os_api.h"
 #include "clock.h"
+#include "ntp.h"
+#include "fs.h"
+#include "desktop_preferences.h"
 #include "user.h"
 #include "font.h"
 #include "thread.h"
@@ -17,10 +20,13 @@
 static uint64_t frequency, origin, lastTicks;
 static uint64_t realtimeBaseNs = DOS_EPOCH * NS_PER_SEC;
 static int hasTimeSample;
+static uint64_t rtc;
 
 void ClockInit(void) {
     // Initialize once before the shell starts its interrupt worker.
     frequency = ArchTimerFrequency();
+    rtc=ArchRtcSeconds();
+    if (rtc) realtimeBaseNs=rtc*NS_PER_SEC;
     origin = ArchTimerRead();
 }
 
@@ -35,6 +41,24 @@ static uint64_t elapsedTicks(void) {
             return ticks;
     }
     return previous;
+}
+
+uint64_t ClockReference(void) {
+    return rtc ? rtc+elapsedTicks()/frequency : 0;
+}
+
+void ClockPreferences(void) {
+    FsDirEntry file;
+    char text[PREF_LIMIT];
+    if (!FsFindPath((const CHAR8 *)"C:" PREF_PATH,&file) || file.IsDirectory ||
+        file.FileSize>sizeof text || FsReadFile(&file,text,file.FileSize)!=file.FileSize) return;
+    char host[PREF_HOST_SIZE];
+    prefServer(host,text,file.FileSize);
+    NtpConfigure(host,prefZone(text,file.FileSize));
+    if (!rtc) return;
+    int64_t seconds=(int64_t)rtc+prefNumber(text,file.FileSize,"clock_offset");
+    if (seconds>=946684800 && seconds<4102444800LL)
+        realtimeBaseNs=(uint64_t)seconds*NS_PER_SEC;
 }
 
 void ClockSetRealtime(uint64_t unix_ns) {

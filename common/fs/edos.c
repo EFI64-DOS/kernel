@@ -6,7 +6,7 @@
 #include "os_api.h"
 #include "user.h"
 
-int ExecEdosProgram(const uint8_t *raw, size_t size, char *const argv[], OsApi *api, const char *path) {
+static int load(const uint8_t *raw, uint8_t **source, size_t size, char *const argv[], OsApi *api, const char *path) {
     const EdosExecHeader *h = (const EdosExecHeader *)raw;
     if (size < sizeof(*h) || h->magic != EDOS_MAGIC || h->version != EDOS_VERSION || !h->reserved ||
         h->reserved > h->file_size || (h->reserved & 4095) || !(h->flags & EDOS_FLAG_SPLIT) ||
@@ -26,7 +26,7 @@ int ExecEdosProgram(const uint8_t *raw, size_t size, char *const argv[], OsApi *
     if (!base)
         return -3;
     memcpy(base, raw + sizeof(*h), h->file_size);
-    memset(base + h->file_size, 0, h->mem_size - h->file_size);
+    // VmmAllocate zeroes the BSS and the tail of the last page.
     uint64_t next = 0;
     for (uint32_t i = 0; i < h->reloc_count; ++i) {
         uint64_t site, value;
@@ -47,9 +47,29 @@ int ExecEdosProgram(const uint8_t *raw, size_t size, char *const argv[], OsApi *
     if (perm) {
         memset(perm, 'W', pages);
         memset(perm, 'X', h->reserved / 4096);
-        rc = UserRun(base, h->mem_size, perm, h->entry_offset, stackSize, raw+end, size-end, argv, api, path);
+        // Keep only dynamic metadata until startup binding finishes.
+        size_t span=h->mem_size, entry=h->entry_offset;
+        if (source && size>end) {
+            uint8_t *table=HeapTryAlloc(size-end);
+            if (!table) { free(perm); VmmFree(base); return -3; }
+            memcpy(table,raw+end,size-end);
+            free(*source);
+            *source=table;
+        }
+        else if (source) { free(*source); *source=NULL; }
+        rc = UserRun(base, span, perm, entry, stackSize, source?*source:raw+end, size-end, argv, api, path);
         return rc; // UserRun consumed the image and permissions.
     }
     VmmFree(base);
+    return rc;
+}
+
+int ExecEdosProgram(const uint8_t *raw,size_t size,char *const argv[],OsApi *api,const char *path) {
+    return load(raw,NULL,size,argv,api,path);
+}
+
+int ExecEdosOwned(uint8_t *raw,size_t size,char *const argv[],OsApi *api,const char *path) {
+    int rc=load(raw,&raw,size,argv,api,path);
+    free(raw);
     return rc;
 }

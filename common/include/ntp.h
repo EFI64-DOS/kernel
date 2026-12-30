@@ -10,3 +10,10 @@ int NtpQuery(unsigned adapter, uint32_t local, uint32_t server, uint32_t gateway
 /* Acquire or reuse DHCP, resolve a hostname or numeric IPv4 address, then query. */
 int NtpQueryHost(unsigned adapter, const char *host, uint64_t *unix_ns);
 void NtpCommand(const char *args);
+
+// Cooperative network worker. Manual requests return a positive ticket.
+void NtpPoll(void);
+void NtpConfigure(const char *host, int minutes);
+int NtpStart(const char *host);
+int NtpStatus(unsigned ticket);
+int ClockZoneMinutes(void);
