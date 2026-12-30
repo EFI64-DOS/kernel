@@ -302,6 +302,36 @@ static int update(Accounts *db,OsAccount *a,unsigned op,int create,int legacy) {
     return rc;
 }
 
+static int sudoPolicy(Table *t,int *feedback) {
+    int rc=load(t,"C:/etc/sudoers",2);
+    if (rc) return rc;
+    int allow=0;
+    char *next;
+    for (char *line=t->data;line;line=next) {
+        next=stpsep(line,"\n");
+        line+=strspn(line," \t");
+        if (!*line || *line=='#') continue;
+        char *fields[5];
+        unsigned n=0;
+        while (*line && n<5) {
+            fields[n++]=line;
+            line+=strcspn(line," \t\r");
+            if (*line) { *line++=0; line+=strspn(line," \t\r"); }
+        }
+        if (n==2 && !strcmp(fields[0],"Defaults")) {
+            if (!strcmp(fields[1],"pwfeedback")) *feedback=1;
+            else if (!strcmp(fields[1],"!pwfeedback")) *feedback=0;
+            else return EINVAL;
+            continue;
+        }
+        if (n!=3 || (strcmp(fields[1],"ALL=(ALL:ALL)") && strcmp(fields[1],"ALL=(ALL)")) ||
+            strcmp(fields[2],"ALL")) return EINVAL;
+        if (!strcmp(fields[0],"%admin")) allow=1;
+        else if (strcmp(fields[0],"root")) return EINVAL;
+    }
+    return allow ? 0 : EACCES;
+}
+
 // The supported sudoers policy grants unrestricted root commands to admin.
 // Parse in the kernel so a caller cannot forge a userland policy result.
 static int adminPolicy(Table *t,const char *name) {
@@ -323,29 +353,20 @@ static int adminPolicy(Table *t,const char *name) {
         }
     }
     if (!member) return EACCES;
-    rc=load(t,"C:/etc/sudoers",2);
-    if (rc) return rc;
-    int allow=0;
-    for (char *line=t->data;line;line=next) {
-        next=stpsep(line,"\n");
-        line+=strspn(line," \t");
-        if (!*line || *line=='#') continue;
-        char *fields[5];
-        unsigned n=0;
-        while (*line && n<5) {
-            fields[n++]=line;
-            line+=strcspn(line," \t\r");
-            if (*line) { *line++=0; line+=strspn(line," \t\r"); }
-        }
-        if (n!=3 || (strcmp(fields[1],"ALL=(ALL:ALL)") && strcmp(fields[1],"ALL=(ALL)")) ||
-            strcmp(fields[2],"ALL")) return EINVAL;
-        if (!strcmp(fields[0],"%admin")) allow=1;
-        else if (strcmp(fields[0],"root")) return EINVAL;
-    }
-    return allow ? 0 : EACCES;
+    int feedback=0;
+    return sudoPolicy(t,&feedback);
 }
 
 static int processAccount(unsigned op,OsAccount *a) {
+    // Query only the prompt setting. This never authenticates a user.
+    if (op==ACCOUNT_PWFEEDBACK) {
+        Table *t=malloc(sizeof *t);
+        if (!t) return ENOMEM;
+        int enabled=0;
+        int rc=sudoPolicy(t,&enabled);
+        free(t);
+        return rc ? rc : enabled ? 0 : ENOENT;
+    }
     if (op==ACCOUNT_PROFILE) {
         memset(a,0,sizeof *a);
         if (!UserUid() && !FsLoginRequired()) {
