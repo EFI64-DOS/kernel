@@ -459,24 +459,20 @@ static int checkVector(UserProcess *p, uintptr_t v) {
     return E2BIG;
 }
 
-// Start new terminals with Login once the root account is provisioned.
-// Only the initial shell and authenticated root shell image get console services.
+// Every physical terminal starts an authenticated session.
+// A missing account database must never authorize a root shell.
 static char *const initArgs[]={"C:/bin/RUNIT.EXE",NULL};
 int UserStartInit(void) {
     TtyEnable();
     return ExecPeProgram(initArgs[0],initArgs);
 }
 static char *const loginArgs[]={"C:/bin/login.exe",NULL};
-static char *const shellArgs[] = {"C:/bin/sh.exe", NULL};
 int UserStartShell(void) {
     TtyEnable();
-    if (FsLoginRequired()) {
-        for (;;) {
-            int rc=ExecPeProgram(loginArgs[0],loginArgs);
-            if (rc<0) return rc;
-        }
+    for (;;) {
+        int rc=ExecPeProgram(loginArgs[0],loginArgs);
+        if (rc<0) return rc;
     }
-    return ExecPeProgram(shellArgs[0],shellArgs);
 }
 
 static int listNames(const char *path, char *out, unsigned capacity) {
@@ -1016,10 +1012,10 @@ static intptr_t dispatch(UserProcess *p, uintptr_t op, uintptr_t a, uintptr_t b,
                 return jobError(p,EBUSY);
         s->leader=1;
         s->session=foregroundGroup[0]=s->pgid=s->pid;
-        // tty1 is ready for login or an interactive shell. Earlier runit
+        // tty1 is ready for login. Earlier runit
         // scripts also execute sh, so loading the shell image is too early.
         KlogBootConsole(0);
-        return FsLoginRequired();
+        return 1; // Older runit versions also must exec LOGIN.EXE.
     case SYS_REBOOT:
         if (s->uid) return jobError(p,EPERM);
         if (!FsFlushWrites()) return jobError(p,EIO);
@@ -1960,7 +1956,7 @@ int UserRun(void *image, size_t size, uint8_t *permissions, size_t entry, size_t
     *p = (UserProcess){.api = *api, .image = image, .permissions = permissions,
                        .size = size, .entry = entry, .stack = PAGE_ROUND(stack),
                        .depth = caller ? caller->depth + !replacing : 1};
-    p->shell = !caller && argv == shellArgs;
+
     // Use the file the loader opened. An arbitrary argv[0] cannot grant access.
     char resolved[256];
     if (path && !FsResolvePath(path,p->executable)) p->executable[0]=0;
