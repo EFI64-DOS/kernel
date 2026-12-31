@@ -2,6 +2,7 @@
 #include "pmm.h"
 #include "vmm.h"
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 
 #define PRESENT 1ull
@@ -352,6 +353,59 @@ void MapWritten(struct Description *file,off_t offset,const void *data,size_t si
     }
 }
 
+// Coalesce adjacent user pages with identical logical permissions. Never
+// expose physical addresses, kernel mappings or the transient CoW bit.
+typedef struct {
+    char *buf;
+    size_t used, cap;
+    uint64_t first,end,flags;
+} MapReport;
+
+static int emitMap(MapReport *m) {
+    if (!m->end) return 0;
+    int n=snprintf(m->buf+m->used,m->cap-m->used,
+        "%x%08x-%x%08x %c%c%c%c 00000000 00:00 0\n",
+        (unsigned)(m->first>>32),(unsigned)m->first,(unsigned)(m->end>>32),(unsigned)m->end,
+        m->flags&VM_USER?'r':'-',m->flags&VM_WRITE?'w':'-',
+        (m->flags&VM_USER) && !(m->flags&VM_NX)?'x':'-',m->flags&SHARED?'s':'p');
+    if (n<0 || (size_t)n>=m->cap-m->used) return -EOVERFLOW;
+    m->used+=n;
+    return 0;
+}
+
+static int reportTable(MapReport *m,uint64_t *table,int shift,uint64_t base) {
+    for (unsigned i=0;i<512;i++) {
+        uint64_t e=table[i],va=base+((uint64_t)i<<shift);
+        if (!(e&PRESENT)) continue;
+        if (shift>12) {
+            if (!(e&VM_USER) || (e&LARGE)) continue;
+            int rc=reportTable(m,(void *)(e&ADDRESS),shift-9,va);
+            if (rc) return rc;
+            continue;
+        }
+        if (!(e&(VM_USER|MANAGED|SHARED))) continue;
+        uint64_t flags=e&(VM_USER|VM_WRITE|VM_NX|SHARED);
+        if (e&PTE_COW) flags|=VM_WRITE;
+        if (va!=m->end || flags!=m->flags) {
+            int rc=emitMap(m);
+            if (rc) return rc;
+            m->first=va;
+            m->flags=flags;
+        }
+        m->end=va+4096;
+    }
+    return 0;
+}
+
+int VmmMaps(uint64_t root,char *buf,size_t cap) {
+    uint64_t e=((uint64_t *)root)[USER_BASE>>39];
+    if ((e&(PRESENT|VM_USER))!=(PRESENT|VM_USER)) return 0;
+    MapReport m={.buf=buf,.cap=cap};
+    int rc=reportTable(&m,(void *)(e&ADDRESS),30,USER_BASE);
+    if (!rc) rc=emitMap(&m);
+    return rc ? rc : (int)m.used;
+}
+
 // Walk only populated subtrees. Drop empty page tables on unmap, but
 // retain them while committing a staged MAP_FIXED replacement.
 static int eraseRange(AddressSpace *mm,uint64_t *table,int shift,
@@ -580,6 +634,7 @@ int MapCopy(AddressSpace *dst,AddressSpace *src) {
     if (!LinkCopy(dst,src)) return 0;
     dst->bytes=src->bytes;
     dst->heapSize=src->heapSize;
+    dst->linuxBreak=src->linuxBreak;
     for (MappingFile *f=src->files;f;f=f->next) {
         MappingFile *copy=HeapTryAlloc(sizeof *copy);
         if (!copy) return 0;

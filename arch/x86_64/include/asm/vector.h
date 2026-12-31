@@ -3,6 +3,7 @@
 // FXSAVE legacy area followed by the high halves of YMM0..15. Only
 // x87/SSE/AVX are enabled in XCR0. The kernel itself uses baseline SSE2.
 #define ARCH_VECTOR_SIZE 768
+#define ARCH_SYSCALL_BYTES 128
 #ifdef __ASSEMBLER__
 .macro save_vector base, offset
     fxsave64 \offset(\base)

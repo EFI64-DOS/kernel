@@ -302,7 +302,9 @@ static int update(Accounts *db,OsAccount *a,unsigned op,int create,int legacy) {
     return rc;
 }
 
-static int sudoPolicy(Table *t,int *feedback) {
+typedef struct { int feedback, lecture; } SudoDefaults;
+
+static int sudoPolicy(Table *t,SudoDefaults *policy) {
     int rc=load(t,"C:/etc/sudoers",2);
     if (rc) return rc;
     int allow=0;
@@ -318,9 +320,14 @@ static int sudoPolicy(Table *t,int *feedback) {
             line+=strcspn(line," \t\r");
             if (*line) { *line++=0; line+=strspn(line," \t\r"); }
         }
+        if (n==4 && !strcmp(fields[0],"Defaults") && !strcmp(fields[1],"lecture") &&
+            !strcmp(fields[2],"=") && !strcmp(fields[3],"once")) {
+            policy->lecture=1;
+            continue;
+        }
         if (n==2 && !strcmp(fields[0],"Defaults")) {
-            if (!strcmp(fields[1],"pwfeedback")) *feedback=1;
-            else if (!strcmp(fields[1],"!pwfeedback")) *feedback=0;
+            if (!strcmp(fields[1],"pwfeedback")) policy->feedback=1;
+            else if (!strcmp(fields[1],"!pwfeedback")) policy->feedback=0;
             else return EINVAL;
             continue;
         }
@@ -334,7 +341,7 @@ static int sudoPolicy(Table *t,int *feedback) {
 
 // The supported sudoers policy grants unrestricted root commands to admin.
 // Parse in the kernel so a caller cannot forge a userland policy result.
-static int adminPolicy(Table *t,const char *name) {
+static int adminPolicy(Table *t,const char *name,SudoDefaults *policy) {
     int rc=load(t,"C:/etc/group",0);
     if (rc) return rc;
     int found=0,member=0;
@@ -353,19 +360,32 @@ static int adminPolicy(Table *t,const char *name) {
         }
     }
     if (!member) return EACCES;
-    int feedback=0;
-    return sudoPolicy(t,&feedback);
+    return sudoPolicy(t,policy);
+}
+
+// Only record a successful sudo authorization. A missing or unwritable
+// marker can repeat the reminder but never grants access.
+static int alreadyLectured(void) {
+    char path[64];
+    FsDirEntry entry;
+    snprintf(path,sizeof path,"C:/etc/.sudo-lectured-%u",(unsigned)UserUid());
+    if (FsFindPath((CHAR8 *)path,&entry))
+        return !entry.IsDirectory && !entry.uid && !(entry.permissions&0022);
+    return 0;
 }
 
 static int processAccount(unsigned op,OsAccount *a) {
     // Query only the prompt setting. This never authenticates a user.
-    if (op==ACCOUNT_PWFEEDBACK) {
+    if (op==ACCOUNT_PWFEEDBACK || op==ACCOUNT_LECTURE) {
         Table *t=malloc(sizeof *t);
         if (!t) return ENOMEM;
-        int enabled=0;
-        int rc=sudoPolicy(t,&enabled);
+        SudoDefaults policy={0};
+        int rc=sudoPolicy(t,&policy);
         free(t);
-        return rc ? rc : enabled ? 0 : ENOENT;
+        if (rc) return rc;
+        if (op==ACCOUNT_LECTURE)
+            return policy.lecture && !alreadyLectured() ? 0 : ENOENT;
+        return policy.feedback ? 0 : ENOENT;
     }
     if (op==ACCOUNT_PROFILE) {
         memset(a,0,sizeof *a);
@@ -401,8 +421,10 @@ static int processAccount(unsigned op,OsAccount *a) {
         char row[512];
         rc=lookup(db,a,ACCOUNT_PROFILE,0,&pw,row);
         if (!rc) rc=update(db,a,ACCOUNT_LOGIN,0,legacy);
-        if (!rc) rc=adminPolicy(&db->users,a->name);
+        SudoDefaults policy={0};
+        if (!rc) rc=adminPolicy(&db->users,a->name,&policy);
         if (!rc) {
+            if (policy.lecture) FsRecordSudoLecture();
             a->uid=a->gid=0;
             strcpy(a->name,"root");
         }

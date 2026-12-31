@@ -3,6 +3,7 @@
 #include <asm/page.h>
 #include <stdint.h>
 #include <stddef.h>
+int VmmMaps(uint64_t root,char *buf,size_t cap);
 void VmmInit(int nx);
 uint64_t VmmKernelRoot(void);
 uint64_t VmmCloneKernelMappings(void);

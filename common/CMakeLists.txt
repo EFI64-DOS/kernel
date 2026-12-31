@@ -4,7 +4,7 @@ target_sources(KERNEL.EXE PRIVATE
     kernel/user.c kernel/user_wait.c kernel/syscalls.c kernel/tty.c
     mm/pmm.c
     fs/fs.c fs/dirent_bridge.c fs/user_fd.c net/inet.c fs/iso9660/iso9660.c
-    fs/dev/dev.c fs/dev/driver.c fs/proc/proc.c fs/exec.c fs/edos.c fs/linker.c
+    fs/dev/dev.c fs/dev/driver.c fs/proc/proc.c fs/exec.c fs/elf64.c fs/edos.c fs/linker.c
     net/ntp.c net/unix_stream.c
     security/account.c security/offline_hash.c security/pam.c)
 

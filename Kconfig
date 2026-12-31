@@ -1,0 +1,10 @@
+config TMPFS_MIB
+    int "Maximum tmpfs size (MiB)"
+    range 1 128
+    default 4 if MINIMAL
+    default 16
+config LOG_KIB
+    int "Kernel log buffer (KiB)"
+    range 4 64
+    default 16 if MINIMAL
+    default 64

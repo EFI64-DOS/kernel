@@ -8,6 +8,8 @@
 
 static unsigned visible, current;
 static volatile unsigned requested;
+static int managed;
+void TtyManaged(void) { managed=1; }
 static int enabled, started[TTY_COUNT];
 
 unsigned TtyVisible(void) { return visible; }
@@ -47,7 +49,7 @@ void TtyService(void) {
     unsigned tty = requested;
     if (!enabled || tty == visible) return;
     if (!started[tty]) {
-        if (!ConsoleAllocate(tty) || ThreadCreateTerminal(terminal,tty) < 0) {
+        if (!ConsoleAllocate(tty) || (!managed && ThreadCreateTerminal(terminal,tty) < 0)) {
             requested = visible;
             FsSerialPrintf("Cannot start tty%u\n",tty+1);
             return;

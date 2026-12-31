@@ -1,6 +1,7 @@
 #include <asm/context.h>
 #include <asm/cpu.h>
 #include "proc.h"
+#include "user_fd.h"
 #include "dev.h"
 #include <strings.h>
 #include "iso9660.h"
@@ -47,6 +48,10 @@ static WorkingDirs working[MAX_THREADS] = {{.dirs={[2]="/"},.drive=2}};
 static unsigned dirIndex[MAX_THREADS], dirRefs[MAX_THREADS]={1};
 #define driveDirs (working[dirIndex[ThreadCurrentId()]].dirs)
 #define currentDrive (working[dirIndex[ThreadCurrentId()]].drive)
+const char *FsThreadCwd(int id) {
+    WorkingDirs *w=&working[dirIndex[id]];
+    return w->dirs[w->drive];
+}
 void FsThreadDrop(int id) { --dirRefs[dirIndex[id]]; }
 void FsThreadShare(int id) {
     FsThreadDrop(id);
@@ -972,12 +977,19 @@ int stat(const char *file, struct stat *st) {
     memset(st, 0, sizeof(struct stat));
 
     int node=DevLookup(file);
+    if (node==DEV_PTS) {
+        char full[256];
+        if (!FsResolvePath(file,full) || !PtyLookup(full+11,st)) { errno=ENOENT; return -1; }
+        return 0;
+    }
     if (node) return DevStat(node,st);
     char proc[256];
     if (ProcPath(file,proc)) {
         char data[PROC_BUFSIZE];
         int size=ProcRead(proc,data,NULL);
         if (size<0 && errno!=EISDIR) return -1;
+        unsigned uid,gid;
+        if (ProcOwner(proc,&uid,&gid)) { st->st_uid=uid; st->st_gid=gid; }
         st->st_mode=size<0 ? S_IFDIR|0555 : S_IFREG|0444;
         st->st_nlink=1;
         // Process subdirectories must differ from /proc for cycle detection.
@@ -1070,6 +1082,15 @@ int NativeFileControl(int fd, unsigned op, uint64_t value) {
     FsDirEntry current;
     snprintf(path,sizeof path,"%c:%s",'A'+s->Entry.Drive,s->Entry.EfsPath);
     if (!FsFindPath((CHAR8 *)path,&current) || !sameFile(&current,&s->Entry)) return ENOENT;
+    if (op==SYS_CHOWN) {
+        int uid=(int)(value>>32),gid=(int)value;
+        int err=FsSetOwnerMode(path,uid,gid,-1);
+        if (!err) {
+            if (uid>=0) s->Entry.uid=uid;
+            if (gid>=0) s->Entry.gid=gid;
+        }
+        return err;
+    }
     if (op==SYS_FMTIME) {
         if (s->Dirty && CommitOpenFile(fd)) return errno;
         return FsSetMtime(&current,value);
@@ -1114,7 +1135,7 @@ static Emu2JmpBuf gEmu2ExitEnv;
 static int        gEmu2ExitCode = 0;
 volatile int gEmu2ShouldExit = 0;
 
-void _exit(int status) {
+_Noreturn void _exit(int status) {
     if (gInEmu2) {
         gInEmu2 = FALSE;
         gEmu2ExitCode = status;
@@ -1424,6 +1445,16 @@ int chdir(const char *path) {
         strcpy(gCwd,target+2);
         return 0;
     }
+#ifdef EDOS_FUSE
+    if (FusePath(target)) {
+        struct stat st;
+        if (FuseStat(target,&st)) return -1;
+        if (!S_ISDIR(st.st_mode)) { errno=ENOTDIR; return -1; }
+        currentDrive=2;
+        strcpy(gCwd,target+2);
+        return 0;
+    }
+#endif
     RamFileEntry *ram = FindRamFile(target);
     if ((!ram || !ram->IsDirectory) &&
         (!FsFindPath((const CHAR8 *)target, &entry) || !entry.IsDirectory)) {

@@ -41,7 +41,7 @@ UserEnter:
     movw %ax, %ds
     movw %ax, %es
     movq syscallTop(%rip), %rsp
-    subq $(ARCH_VECTOR_SIZE+112), %rsp
+    subq $(ARCH_VECTOR_SIZE+32+ARCH_SYSCALL_BYTES), %rsp
     xor %eax, %eax
     jmp syscallReturn
 freshImage:
@@ -103,7 +103,7 @@ UserSyscall:
     movq syscallTop(%rip), %rsp
     pushq savedUserRsp(%rip)
     pushq %rcx
-    # Frame copied by fork: vector state, eight nonvolatiles, RIP and RSP.
+    # Frame copied by fork: vector state, ArchSyscallFrame.
     pushq %rbx
     pushq %rbp
     pushq %rdi
@@ -112,6 +112,12 @@ UserSyscall:
     pushq %r13
     pushq %r14
     pushq %r15
+    pushq %rdx
+    pushq %r10
+    pushq %r8
+    pushq %r9
+    pushq $0
+    pushq %r11
     subq $(ARCH_VECTOR_SIZE+32), %rsp
     save_vector %rsp,32
     fxrstor64 cleanFx(%rip)
@@ -120,19 +126,23 @@ UserSyscall:
     shrq $39, %r11
     cmpq $128, %r11
     jne badReturn
-    movq (ARCH_VECTOR_SIZE+104)(%rsp), %r11
+    movq (ARCH_VECTOR_SIZE+32+ARCH_SYSCALL_BYTES-8)(%rsp), %r11
     shrq $39, %r11
     cmpq $128, %r11
     jne badReturn
-    movq %r8, %r9
-    movq %rdx, %r8
-    movq %r10, %rdx
+    leaq (ARCH_VECTOR_SIZE+32)(%rsp), %rdx
     movq %rax, %rcx
     call syscall_dispatch
     cli
 syscallReturn:
     load_vector %rsp,32
     addq $(ARCH_VECTOR_SIZE+32), %rsp
+    popq %r11
+    addq $8,%rsp
+    popq %r9
+    popq %r8
+    popq %r10
+    popq %rdx
     popq %r15
     popq %r14
     popq %r13
@@ -142,11 +152,9 @@ syscallReturn:
     popq %rbp
     popq %rbx
     popq %rcx
-    xor %edx,%edx
-    xor %r8d,%r8d
-    xor %r9d,%r9d
-    xor %r10d,%r10d
-    movl $0x202, %r11d
+    # Keep arithmetic flags and DF, never restore privileged flags.
+    andl $0xcd5,%r11d
+    orl $0x202,%r11d
     popq %rsp
     sysretq
 badReturn:

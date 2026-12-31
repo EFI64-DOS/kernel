@@ -8,11 +8,17 @@ include(cmake/KernelPlatform.cmake)
 add_executable(KERNEL.EXE)
 add_subdirectory(arch/${KERNEL_ARCH})
 add_subdirectory(common)
+if(EFI64DOS_CONFIG)
+    target_compile_definitions(KERNEL.EXE PRIVATE EDOS_TMP_MIB=${CONFIG_TMPFS_MIB} EDOS_LOG_KIB=${CONFIG_LOG_KIB})
+    if(NOT CONFIG_DHCP_ON_BOOT)
+        target_compile_definitions(KERNEL.EXE PRIVATE EDOS_MANUAL_NETWORK)
+    endif()
+endif()
 
 target_link_libraries(KERNEL.EXE PRIVATE
         kernel_platform efi64dos_printf emu2 zlib
         # Use the curses archive without the userland startup/link flags.
-        kernel_ncurses
+        $<$<NOT:$<BOOL:${EFI64DOS_CONFIG}>>:kernel_ncurses>
         "${NEWLIB_DIR}/lib/libc.a"
         "${NEWLIB_DIR}/lib/libm.a")
 

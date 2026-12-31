@@ -669,6 +669,8 @@ static int EfsDiskRead(void *ctx, uint64_t block, void *data) {
            !ReadDisk(v->disk, v->PartStartLba + block * 8, 8, data);
 }
 
+static int flush_efs(void *ctx) { return !DiskFlush(((DiskVolume *)ctx)->disk); }
+
 static int EfsDiskWrite(void *ctx, uint64_t block, const void *data) {
     DiskVolume *v = ctx;
     return block >= v->VolumeSectors / 8 ||
@@ -683,7 +685,10 @@ static uint64_t EfsTime(void *ctx) {
 
 // Private EFS instance with no disk device or cache writeback. Keep /tmp
 // in its namespace so open descriptors retain their canonical DOS paths.
-enum { TMP_BLOCKS = 4096, TMP_INODES = 512 };
+#ifndef EDOS_TMP_MIB
+#define EDOS_TMP_MIB 16
+#endif
+enum { TMP_BLOCKS = EDOS_TMP_MIB * 256, TMP_INODES = 512 };
 static Efs *tmpfs;
 _Static_assert(TMP_BLOCKS <= EFS_BLOCK_SIZE * 8 && TMP_BLOCKS % 8 == 0, "tmpfs requires one bitmap block");
 static unsigned char *tmpPages[TMP_BLOCKS];
@@ -724,7 +729,7 @@ static int TmpWrite(void *ctx, uint64_t block, const void *data) {
 
 static BOOLEAN MountTmp(void) {
     if (tmpfs) return TRUE;
-    EfsDevice dev = {NULL, TMP_BLOCKS, TmpRead, TmpWrite, EfsTime};
+    EfsDevice dev = {NULL, TMP_BLOCKS, TmpRead, TmpWrite, EfsTime, NULL};
     if (efs_format(&dev, TMP_INODES) || efs_mount(&tmpfs, &dev) ||
         efs_create_as(tmpfs, "/tmp", EFS_DIR, 0, 0, 0777)) {
         efs_unmount(tmpfs);
@@ -749,6 +754,9 @@ static Efs *PathFs(const char *path) {
     return FsTmpPath(2 + (volume - volumes), path) ? tmpfs : volume->efs;
 }
 
+#ifdef EDOS_NTFS
+#include "ntfs.inc"
+#endif
 static int MountVolume(unsigned disk, UINT64 foundLba, UINT64 limit) {
     if (!limit) return 0;
     unsigned index=volumeCount?1:0; // Never assign a replacement disk to C:.
@@ -761,6 +769,9 @@ static int MountVolume(unsigned disk, UINT64 foundLba, UINT64 limit) {
     volume->offline=TRUE;
     volume->disk = disk;
     if (!ReadDisk(disk, foundLba, 1, gSectorBuf)) return 0;
+#ifdef EDOS_NTFS
+    if (ntfsProbe(disk,foundLba,limit,gSectorBuf)) return 0;
+#endif
     uint64_t magic;
     memcpy(&magic, gSectorBuf, sizeof magic);
     if (magic == EFS_MAGIC) {
@@ -770,12 +781,14 @@ static int MountVolume(unsigned disk, UINT64 foundLba, UINT64 limit) {
             foundLba + blocks * 8 < foundLba) return 0;
         volume->PartStartLba = foundLba;
         volume->VolumeSectors = blocks * 8;
-        EfsDevice dev = {volume, blocks, EfsDiskRead, disk == CD_DISK ? NULL : EfsDiskWrite, EfsTime};
+        EfsDevice dev = {volume, blocks, EfsDiskRead, disk == CD_DISK ? NULL : EfsDiskWrite, EfsTime, flush_efs};
         int rc = efs_mount(&volume->efs, &dev);
         if (rc) {
             FsSerialPrintf("EFS mount failed: %s\n", efs_error(rc));
             return 0;
         }
+        FsSerialPrintf("EFS journal: %s\n", efs_journal_status(volume->efs) == 2 ?
+                       "replayed" : efs_journal_status(volume->efs) ? "clean" : "legacy");
         efs_dos_lookup(volume->efs);
         volume->SectorsPerClust = 8;
         volume->TotalClusters = blocks - efs_info(volume->efs)->data_start_blk;
@@ -844,6 +857,9 @@ int FsFatPartition(unsigned disk, UINT32 start, UINT32 sectors) {
 static void ScanDisk(unsigned disk) {
     MbrSector mbr;
     if (!ReadDisk(disk, 0, 1, &mbr)) return;
+#ifdef EDOS_NTFS
+    if (ntfsProbe(disk,0,~0ULL,(const UINT8 *)&mbr)) return;
+#endif
     if (!memcmp(&mbr, "EFS1", 4) || IsValidFatBpb((FatBpb *)&mbr)) {
         if (MountVolume(disk,0,~0ULL)) return;
     }
@@ -2371,6 +2387,10 @@ static int allowed(const FsDirEntry *entry,unsigned need) {
 }
 
 int FsAccess(const char *path,unsigned need,unsigned options) {
+#ifdef EDOS_FUSE
+    extern int FusePath(const char *);
+    if (FusePath(path)) return EBUSY;
+#endif
     char full[256];
     if (!FsResolvePath(path,full)) return ENOENT;
     BOOLEAN temporary = FsTmpPath(full[0]-'A',full+2);
@@ -2457,6 +2477,15 @@ int FsEnsureHome(const char *path,unsigned uid,unsigned gid) {
 }
 
 // The account service writes only these fixed, protected EFS paths.
+void FsRecordSudoLecture(void) {
+    Efs *fs=volumes[0].efs;
+    if (!fs) return;
+    char path[64];
+    snprintf(path,sizeof path,"/etc/.sudo-lectured-%u",(unsigned)UserUid());
+    // The caller has authenticated but still runs with its original UID.
+    (void)efs_create_as(fs,path,EFS_FILE,0,0,0600);
+}
+
 int FsPublishAccounts(int secret,const char *data,size_t len) {
     Efs *fs=volumes[0].efs;
     const char *tmp=secret?"/etc/shadow.new":"/etc/passwd.new";
@@ -2479,6 +2508,9 @@ void FsDiskAttached(unsigned disk) {
 }
 
 void FsDiskDetached(unsigned disk) {
+#ifdef EDOS_NTFS
+    ntfsDetach(disk);
+#endif
     if ((int)disk==systemDisk) systemDisk=-2;
     // Drop pending writes to removed media, preserving FIFO order elsewhere.
     unsigned kept=0;

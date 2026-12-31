@@ -26,3 +26,9 @@ static inline int ArchUserWriteFault(unsigned vector, uint64_t error) {
 static inline int ArchFaultSignal(unsigned vector) {
     return vector == 6 ? 4 : vector == 0 ? 8 : 11;
 }
+
+// Push order in UserSyscall, also copied on fork.
+typedef struct {
+    uintptr_t flags,pad,r9,r8,r10,rdx,r15,r14,r13,r12,rsi,rdi,rbp,rbx,rip,rsp;
+} ArchSyscallFrame;
+_Static_assert(sizeof(ArchSyscallFrame)==ARCH_SYSCALL_BYTES,"syscall frame");

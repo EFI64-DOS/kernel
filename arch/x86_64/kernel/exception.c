@@ -56,7 +56,7 @@ static void set_gate(unsigned vector, void (*handler)(void))
     gIdt[vector].offset_low = (uint16_t)address;
     gIdt[vector].selector = gKernelCodeSelector;
     gIdt[vector].ist = 0;
-    gIdt[vector].attributes = 0x8E;
+    gIdt[vector].attributes = vector==3 ? 0xEE : 0x8E; // Allow user INT3 only.
     gIdt[vector].offset_middle = (uint16_t)(address >> 16);
     gIdt[vector].offset_high = (uint32_t)(address >> 32);
     gIdt[vector].reserved = 0;
@@ -133,7 +133,8 @@ void X64ExceptionDispatch(uint64_t vector, uint64_t *frame,const void *fx)
     if (SmpInterrupt(vector,frame,fx,&sampled)) return;
     if (vector == 32) {
         KbdTimerInterrupt();
-        ProcTick((frame[2] & 3) == 3,ThreadSamplePeers(sampled));
+        ThreadSamplePeers(sampled);
+        ProcTick((frame[2] & 3) == 3,sampled);
         TtyTick();
         // Preempt only user frames. The exception stub saved all GPRs,
         // FP state and the IRET frame on this thread's private stack.
@@ -151,7 +152,7 @@ void X64ExceptionDispatch(uint64_t vector, uint64_t *frame,const void *fx)
     uint64_t cr2 = 0;
     if (vector == 14) __asm__ __volatile__("mov %%cr2, %0" : "=r"(cr2));
     if ((frame[2] & 3) == 3 && (vector != 14 || (frame[0] & 4)))
-        return UserFault((unsigned)vector, frame[0], rip, cr2);
+        return UserException(frame,fx,cr2);
     show_bsod(vector == 14 ? "Kernel page fault" : "Unhandled x64 processor exception",
               (unsigned)vector, vector == 14 ? cr2 : rip, rva);
     wait_for_key();

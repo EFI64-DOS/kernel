@@ -55,6 +55,7 @@ void ClockPreferences(void) {
     char host[PREF_HOST_SIZE];
     prefServer(host,text,file.FileSize);
     NtpConfigure(host,prefZone(text,file.FileSize));
+    NtpAutomatic(prefNumber(text,file.FileSize,"ntp_disabled")!=1);
     if (!rtc) return;
     int64_t seconds=(int64_t)rtc+prefNumber(text,file.FileSize,"clock_offset");
     if (seconds>=946684800 && seconds<4102444800LL)

@@ -7,6 +7,7 @@
 #include <string.h>
 #include "os_api.h"
 #include "edos.h"
+#include "elf64.h"
 #include "font.h"
 #include <keyboard.h>
 #include <sys/errno.h>
@@ -188,6 +189,9 @@ static int loadProgram(const char *path, char *const argv[], unsigned depth) {
         .LastError = ApiLastError,
         .PollKey = KbdPollEvent
     };
+
+    if (!memcmp(raw,"\177ELF",4))
+        return elf64_load(raw,bytes,argv,&api,path);
 
     if (((EdosExecHeader *)raw)->magic == EDOS_MAGIC) {
         return ExecEdosOwned(raw,bytes,argv,&api,path);

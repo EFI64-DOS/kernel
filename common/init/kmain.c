@@ -460,7 +460,9 @@ int KernelShell(const BootInfo *info) {
     if (diskMounted && (ioWorker=ThreadCreate(FatFlushThread, NULL, 65536)) < 0)
         printf("WARNING: FAT write-back thread unavailable.\n");
 
-    IpBoot();
+#ifndef EDOS_MANUAL_NETWORK
+    UserBootNetwork();
+#endif
     FsSerialPrintf("Welcome to EFI64-DOS!\n");
 
     FsDirEntry shell;
@@ -473,6 +475,7 @@ int KernelShell(const BootInfo *info) {
         memcpy(line,startup->line[i],sizeof line);
         line[sizeof line-1]=0;
         if (!strcasecmp(line,"quiet")) continue;
+#ifndef EDOS_DIRECT_BOOT
         // Disk installation is a boot-menu action, never a shell command.
         if (!strcasecmp(line, "install") || !strcasecmp(line, "install-gui")) {
             KlogBootConsole(0);
@@ -480,16 +483,16 @@ int KernelShell(const BootInfo *info) {
             KlogBootConsole(!quietBoot);
             continue;
         }
+#endif
         printf("%s\n",line);
         int rc=runCommand(line,0);
         if (rc>0) return 0;
         if (rc<0) break;
     }
 
-    FsSerialPrintf("Starting /bin/RUNIT.EXE as PID 1\n");
     int rc=UserStartInit();
     KlogBootConsole(0);
-    FsSerialPrintf("Kernel panic: runit failed or exited (%d)\n",rc);
-    printf("Kernel panic: /bin/RUNIT.EXE failed or exited (%d)\n",rc);
+    FsSerialPrintf("Kernel panic: init failed or exited (%d)\n",rc);
+    printf("Kernel panic: init failed or exited (%d)\n",rc);
     ArchHalt();
 }

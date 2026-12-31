@@ -78,6 +78,7 @@ UINT32  FsReadFile(const FsDirEntry *Entry, VOID *Buffer, UINT32 MaxBytes);
 enum { ACCESS_PARENT=1, ACCESS_CREATE=2 };
 int FsLoginRequired(void);
 int FsEnsureHome(const char *path,unsigned uid,unsigned gid);
+void FsRecordSudoLecture(void);
 int FsPublishAccounts(int secret,const char *data,size_t len);
 int FsAccess(const char *path,unsigned need,unsigned options);
 int FsSetOwnerMode(const char *path,int owner,int group,int mode);

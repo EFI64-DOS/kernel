@@ -166,7 +166,7 @@ void ThreadUserTick(uint64_t *frame,void *fx) {
     thread->userFrame=NULL;
     // Faults from the other CPU follow the same COW and signal path as
     // local faults, with CR2 captured before switching back to kernel CR3.
-    if(frame[-1]<32) UserFault(frame[-1],frame[0],frame[1],thread->faultAddress);
+    if(frame[-1]<32) UserException(frame,fx,thread->faultAddress);
     if(frame[-1]==241 && (frame[4]<USER_BASE || frame[4]>=USER_END))
         UserFault(13,0,frame[1],0);
 }

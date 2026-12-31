@@ -13,6 +13,7 @@ void NtpCommand(const char *args);
 
 // Cooperative network worker. Manual requests return a positive ticket.
 void NtpPoll(void);
+void NtpAutomatic(int enabled);
 void NtpConfigure(const char *host, int minutes);
 int NtpStart(const char *host);
 int NtpStatus(unsigned ticket);

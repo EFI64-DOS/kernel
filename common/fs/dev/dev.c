@@ -11,6 +11,10 @@
 #include <string.h>
 #include <strings.h>
 
+#ifdef EDOS_NTFS
+#include "ntfs_volume.h"
+_Static_assert(DEV_FUSE<DEV_NTFS && DEV_NTFS+NTFS_SLOTS<=DEV_DRIVER,"device range");
+#endif
 static const char *const names[]={"null","zero","random","urandom","tty"};
 
 int DevLookup(const char *path) {
@@ -20,6 +24,21 @@ int DevLookup(const char *path) {
     if (!strcasecmp(full,"C:/dev")) return DEV_DIR;
     if (strncasecmp(full,"C:/dev/",7)) return DEV_NONE;
     const char *s=full+7;
+#ifdef EDOS_FUSE
+    if (!strcasecmp(s,"fuse")) return DEV_FUSE;
+#endif
+#ifdef EDOS_NTFS
+    if (!strncasecmp(s,"ntfs",4)) {
+        char name[16];
+        for (unsigned i=0;i<NTFS_SLOTS;i++) if (NtfsSize(i)) {
+            snprintf(name,sizeof name,"ntfs%u",i);
+            if (!strcasecmp(name,s)) return DEV_NTFS+i;
+        }
+    }
+#endif
+    if (!strcmp(s,"ptmx")) return DEV_PTMX;
+    if (!strcmp(s,"pts")) return PTS_DIR;
+    if (!strncmp(s,"pts/",4)) return PtyLookup(s+4,NULL)?DEV_PTS:DEV_MISSING;
     if (!strcasecmp(s,"dri")) return DRI_DIR;
     if (ConsoleHasFramebuffer()) {
         if (!strcasecmp(s,"fb0")) return DEV_FB;
@@ -41,12 +60,22 @@ int DevLookup(const char *path) {
 
 int DevList(int node,char *out,unsigned capacity) {
     unsigned n=0;
+    if (node==PTS_DIR) return PtyList(out,capacity);
     if (node==MNT_DIR) {
         for (unsigned i=3;i<FsDriveCount() && i<26 && n<capacity;i++)
             if (FsPresent(i)) snprintf(out+256*n++,256,"%c",'A'+i);
     } else if (node==DRI_DIR) {
         if (ConsoleHasFramebuffer() && capacity) strcpy(out+256*n++,"card0");
     } else if (node==DEV_DIR) {
+#ifdef EDOS_FUSE
+        if (n<capacity) strcpy(out+256*n++,"fuse");
+#endif
+#ifdef EDOS_NTFS
+        for (unsigned i=0;i<NTFS_SLOTS && n<capacity;i++)
+            if (NtfsSize(i)) snprintf(out+256*n++,256,"ntfs%u",i);
+#endif
+        if (n<capacity) strcpy(out+256*n++,"ptmx");
+        if (n<capacity) strcpy(out+256*n++,"pts");
         if (n<capacity) strcpy(out+256*n++,"dri");
         if (ConsoleHasFramebuffer() && n<capacity) strcpy(out+256*n++,"fb0");
         for (unsigned i=0;i<sizeof names/sizeof *names && n<capacity;i++)
@@ -66,10 +95,17 @@ int DevStat(int node,struct stat *st) {
     memset(st,0,sizeof *st);
     st->st_ino=node;
     st->st_nlink=1;
-    if (node==DEV_DIR || node==MNT_DIR || node==DRI_DIR) st->st_mode=S_IFDIR|0555;
+#ifdef EDOS_NTFS
+    if (NtfsNode(node)) {
+        st->st_mode=S_IFCHR|0600;
+        st->st_rdev=node;
+        return 0;
+    }
+#endif
+    if (node==DEV_DIR || node==MNT_DIR || node==DRI_DIR || node==PTS_DIR) st->st_mode=S_IFDIR|0555;
     else {
         st->st_mode=S_IFCHR|0666;
-        st->st_rdev=node;
+        st->st_rdev=node==DEV_FUSE ? (10<<8)|229 : node;
     }
     return 0;
 }

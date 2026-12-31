@@ -8,7 +8,7 @@ typedef struct MappingFile MappingFile;
 typedef struct {
     unsigned refs;
     uint64_t root;
-    size_t bytes,heapSize,imageSize;
+    size_t bytes,heapSize,linuxBreak,imageSize;
     MappingFile *files;
     struct LinkMap *modules;
     int linking;

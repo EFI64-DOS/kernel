@@ -16,8 +16,8 @@
 #include <time.h>
 #include <unistd.h>
 
-static const char *const globalFiles[]={"cpuinfo","uptime","loadavg","stat","meminfo","kmsg","self",NULL};
-static const char *const processFiles[]={"comm","cmdline","status","stat",NULL};
+static const char *const globalFiles[]={"cpuinfo","uptime","loadavg","stat","vmstat","meminfo","kmsg","self",NULL};
+static const char *const processFiles[]={"comm","cmdline","status","stat","statm","maps","task",NULL};
 static volatile uint64_t userTicks, systemTicks, idleTicks;
 static volatile unsigned load[3];
 static uint64_t networkPolls;
@@ -28,7 +28,14 @@ void ProcNetworkPoll(void) { ++networkPolls; }
 
 // Sample at PIT frequency. A CPU waiting in a polling syscall with no
 // runnable users is idle from the native scheduler's point of view.
-void ProcTick(int user,unsigned busyPeers) {
+static uint64_t peerUser[SMP_LIMIT], peerIdle[SMP_LIMIT], bspUser, bspIdle;
+void ProcTick(int user,unsigned peerMask) {
+    unsigned busyPeers=0;
+    for (unsigned mask=SmpMask() & ~1u; mask; mask &= mask-1) {
+        unsigned i=__builtin_ctz(mask);
+        if (peerMask & (1u<<i)) { ++busyPeers; ++peerUser[i]; }
+        else ++peerIdle[i];
+    }
     static unsigned elapsed;
     static const unsigned decay[]={1083,218,73}; // Q16: 1-exp(-1/(60,300,900))
     unsigned ready=UserRunnable();
@@ -36,9 +43,9 @@ void ProcTick(int user,unsigned busyPeers) {
     idleTicks+=SmpCount()-1-busyPeers;
     if (user) {
         UserSample();
-        userTicks++;
+        userTicks++; bspUser++;
     } else if (ready) systemTicks++;
-    else idleTicks++;
+    else { idleTicks++; bspIdle++; }
     if (++elapsed<PROC_HZ) return;
     elapsed=0;
     for (unsigned i=0;i<3;i++)
@@ -74,22 +81,48 @@ static const char *lookup(const char *full,ProcInfo *info) {
         part=end;
     }
     if (pid<=0 || pid>INT32_MAX || (*part && *part!='/')) return NULL;
-    for (unsigned i=0;i<PROC_SLOTS;i++)
-        if (UserSnapshot(i,info) && info->pid==pid) return *part ? part+1 : part;
+    for (unsigned i=0;i<PROC_SLOTS;i++) {
+        if (!UserSnapshot(i,info) || info->pid!=pid) continue;
+        if (strncasecmp(part,"/task/",6)) return *part ? part+1 : part;
+        int group=info->tgid;
+        char *end;
+        long tid=strtol(part+6,&end,10);
+        if (tid<=0 || tid>INT32_MAX || (*end && *end!='/')) return NULL;
+        for (unsigned j=0;j<PROC_SLOTS;j++)
+            if (UserSnapshot(j,info) && info->tgid==group && info->pid==tid)
+                return *end ? end+1 : end;
+        return NULL;
+    }
     return NULL;
+}
+
+int ProcOwner(const char *full,unsigned *uid,unsigned *gid) {
+    ProcInfo p;
+    if (!lookup(full,&p)) return 0;
+    *uid=p.pid?p.euid:0;
+    *gid=p.pid?p.egid:0;
+    return 1;
 }
 
 int ProcList(const char *full,char *out,unsigned capacity) {
     ProcInfo p;
     const char *leaf=lookup(full,&p);
     if (!leaf) return error(ENOENT);
+    if (p.pid && !strcasecmp(leaf,"task")) {
+        int group=p.tgid;
+        unsigned n=0;
+        for (unsigned j=0;j<PROC_SLOTS && n<capacity;j++)
+            if (UserSnapshot(j,&p) && p.tgid==group)
+                snprintf(out+256*n++,256,"%d",p.pid);
+        return n;
+    }
     if (*leaf) return error(ENOTDIR);
     const char *const *files=p.pid ? processFiles : globalFiles;
     unsigned n=0;
     while (*files && n<capacity) strcpy(out+256*n++,*files++);
     if (!p.pid)
         for (unsigned i=0;i<PROC_SLOTS && n<capacity;i++)
-            if (UserSnapshot(i,&p)) snprintf(out+256*n++,256,"%d",p.pid);
+            if (UserSnapshot(i,&p) && p.tgid==p.pid) snprintf(out+256*n++,256,"%d",p.pid);
     return n;
 }
 
@@ -112,9 +145,15 @@ int ProcRead(const char *full,char buf[PROC_BUFSIZE],const char **source) {
             HeapUsage(&total,&available);
             UINT64 hits,misses;
             DiskCacheStats(&hits,&misses);
-            return snprintf(buf,PROC_BUFSIZE,"MemTotal: %u kB\nMemFree: %u kB\nCacheHits: %llu\nCacheMisses: %llu\nLibShared: %llu kB\n",
-                (unsigned)(total/1024),(unsigned)(available/1024),(unsigned long long)hits,
+            return snprintf(buf,PROC_BUFSIZE,"MemTotal: %u kB\nMemFree: %u kB\nMemAvailable: %u kB\nBuffers: %u kB\nCached: 0 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\nCacheHits: %llu\nCacheMisses: %llu\nLibShared: %llu kB\n",
+                (unsigned)(total/1024),(unsigned)(available/1024),(unsigned)(available/1024),DiskBufferKiB(),(unsigned long long)hits,
                 (unsigned long long)misses,(unsigned long long)(LinkSharedBytes()/1024));
+        }
+        if (!strcmp(leaf,"vmstat")) {
+            size_t total,available;
+            HeapUsage(&total,&available);
+            return snprintf(buf,PROC_BUFSIZE,"nr_free_pages %llu\npswpin 0\npswpout 0\n",
+                            (unsigned long long)(available/4096));
         }
         if (!strcmp(leaf,"uptime")) {
             struct timespec now;
@@ -134,9 +173,24 @@ int ProcRead(const char *full,char buf[PROC_BUFSIZE],const char **source) {
             return snprintf(buf,PROC_BUFSIZE,"%u.%02u %u.%02u %u.%02u %u/%u %u\n",
                 DECIMAL(a),DECIMAL(b),DECIMAL(c),UserRunnable(),count,latest);
         }
-        return snprintf(buf,PROC_BUFSIZE,"cpu  %llu 0 %llu %llu\nprocs_running %u\nnet_polls %llu\n",
-            (unsigned long long)userTicks,(unsigned long long)systemTicks,
-            (unsigned long long)idleTicks,UserRunnable(),(unsigned long long)networkPolls);
+        struct timespec real,up;
+        clock_gettime(CLOCK_REALTIME,&real);
+        clock_gettime(CLOCK_MONOTONIC,&up);
+        int n=snprintf(buf,PROC_BUFSIZE,"cpu  %llu 0 %llu %llu 0 0 0 0 0 0\n",
+            (unsigned long long)userTicks,(unsigned long long)systemTicks,(unsigned long long)idleTicks);
+        for (unsigned mask=SmpMask();mask;mask&=mask-1) {
+            unsigned i=__builtin_ctz(mask);
+            n+=snprintf(buf+n,PROC_BUFSIZE-n,"cpu%u %llu 0 %llu %llu 0 0 0 0 0 0\n",i,
+                (unsigned long long)(i?peerUser[i]:bspUser),(unsigned long long)(i?0:systemTicks),
+                (unsigned long long)(i?peerIdle[i]:bspIdle));
+        }
+        return n+snprintf(buf+n,PROC_BUFSIZE-n,"btime %llu\nprocs_running %u\nnet_polls %llu\n",
+            (unsigned long long)(real.tv_sec-up.tv_sec),UserRunnable(),(unsigned long long)networkPolls);
+    }
+    if (!strcasecmp(leaf,"task")) return error(EISDIR);
+    if (!strcasecmp(leaf,"maps")) {
+        int n=UserMaps(p.pid,buf);
+        return n<0 ? error(-n) : n;
     }
     if (!strcasecmp(leaf,"comm"))
         return snprintf(buf,PROC_BUFSIZE,"%s\n",p.command.name);
@@ -144,27 +198,35 @@ int ProcRead(const char *full,char buf[PROC_BUFSIZE],const char **source) {
         memcpy(buf,p.command.args,p.command.length);
         return p.command.length;
     }
+    if (!strcasecmp(leaf,"statm"))
+        return snprintf(buf,PROC_BUFSIZE,"%u %u\n",(unsigned)(p.bytes/4096),(unsigned)(p.bytes/4096));
     if (!strcasecmp(leaf,"status"))
         return snprintf(buf,PROC_BUFSIZE,
-            "Name:\t%s\nState:\t%c\nPid:\t%d\nPPid:\t%d\nPgid:\t%d\nTTY:\ttty%d\n"
-            "Uid:\t%u\t%u\nGid:\t%u\t%u\nVmSize:\t%u kB\nUserTicks:\t%llu\n",
-            p.command.name,p.state,p.pid,p.parent,p.group,p.tty,p.uid,p.euid,p.gid,p.egid,(unsigned)(p.bytes/1024),
+            "Name:\t%s\nState:\t%c\nTgid:\t%d\nThreads:\t%d\nPid:\t%d\nPPid:\t%d\nPgid:\t%d\nTTY:\ttty%d\n"
+            "Uid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\nVmRSS:\t%u kB\nVmSize:\t%u kB\nUserTicks:\t%llu\n",
+            p.command.name,p.state,p.tgid,p.threads,p.pid,p.parent,p.group,p.tty,p.uid,p.euid,p.euid,p.euid,
+            p.gid,p.egid,p.egid,p.egid,(unsigned)(p.bytes/1024),(unsigned)(p.bytes/1024),
             (unsigned long long)p.ticks);
     // Linux field numbering through rss. Shared frames count in each mapping.
     if (!strcasecmp(leaf,"stat"))
         return snprintf(buf,PROC_BUFSIZE,
-            "%d (%s) %c %d %d %d %d %d 0 0 0 0 0 %llu 0 0 0 0 0 1 0 %llu %llu %u\n",
+            "%d (%s) %c %d %d %d %d %d 0 0 0 0 0 %llu 0 0 0 20 0 %d 0 %llu %llu %u\n",
             p.pid,p.command.name,p.state,p.parent,p.group,p.session,1024+p.tty,p.foreground,
-            (unsigned long long)p.ticks,(unsigned long long)p.start,
+            (unsigned long long)p.ticks,p.threads,(unsigned long long)p.start,
             (unsigned long long)p.bytes,(unsigned)(p.bytes/4096));
     return error(ENOENT);
 }
 
 // Single CPU. No allocation or scheduling while updating the ring.
-static char ring[65536];
+#ifndef EDOS_LOG_KIB
+#define EDOS_LOG_KIB 64
+#endif
+static char ring[EDOS_LOG_KIB * 1024];
 static unsigned head, used;
+static uint64_t written;
 static int startLine=1;
 static void append(char c) {
+    written++;
     ring[head++]=c;
     head%=sizeof ring;
     if (used<sizeof ring) ++used;
@@ -201,6 +263,22 @@ int KlogWrite(const char *text) {
         if (end>first) ConsoleWrite(ring+first,end-first);
     }
     return display;
+}
+
+int KlogSince(uint64_t *cursor,char *out,unsigned capacity) {
+    uintptr_t flags=ArchIrqSave();
+    uint64_t pos=*cursor;
+    if (pos>written || written-pos>used) pos=written-used;
+    unsigned n=written-pos;
+    unsigned first=(head+sizeof ring-n)%sizeof ring;
+    if (n>capacity) n=capacity;
+    unsigned a=sizeof ring-first;
+    if (a>n) a=n;
+    memcpy(out,ring+first,a);
+    memcpy(out+a,ring,n-a);
+    *cursor=pos+n;
+    ArchIrqRestore(flags);
+    return n;
 }
 
 int KlogSnapshot(char *out) {

@@ -12,7 +12,7 @@
 enum { ENDPOINTS = 32, QUEUE = 8 };
 typedef struct {
     struct pbuf *p;
-    uint32_t address;
+    ip_addr_t address;
     uint16_t port, offset;
 } Packet;
 struct Endpoint {
@@ -83,7 +83,7 @@ static void datagram(void *ctx, struct udp_pcb *pcb, struct pbuf *p, const ip_ad
         pbuf_free(p);
         return;
     }
-    s->packets[(s->head + s->count++) % QUEUE] = (Packet){p, lwip_ntohl(ip->addr), port, 0};
+    s->packets[(s->head + s->count++) % QUEUE] = (Packet){p, *ip, port, 0};
 }
 static err_t connected(void *ctx, struct tcp_pcb *pcb, err_t e) {
     Endpoint *s = ctx;
@@ -135,7 +135,23 @@ void netClose(Endpoint *s) {
     s->kind = 0;
 }
 
-int netOpen(Endpoint *listener, OsInet *r, Endpoint **out) {
+static ip_addr_t requestIp(const NetRequest *r) {
+    ip_addr_t ip={0};
+    if (r->family==10) {
+        IP_SET_TYPE_VAL(ip,IPADDR_TYPE_V6);
+        memcpy(ip_2_ip6(&ip)->addr,r->ip6,16);
+        ip6_addr_set_zone(ip_2_ip6(&ip),r->scope);
+    } else ip_addr_set_ip4_u32(&ip,lwip_htonl(r->address));
+    return ip;
+}
+static void reportIp(NetRequest *r,const ip_addr_t *ip) {
+    r->family=IP_IS_V6(ip)?10:2;
+    if (r->family==10) {
+        memcpy(r->ip6,ip_2_ip6(ip)->addr,16);
+        r->scope=ip6_addr_zone(ip_2_ip6(ip));
+    } else r->address=lwip_ntohl(ip_2_ip4(ip)->addr);
+}
+int netOpen(Endpoint *listener, NetRequest *r, Endpoint **out) {
     IpEnsure();
     IpPoll();
     if (r->operation == OS_ACCEPT) {
@@ -153,7 +169,7 @@ int netOpen(Endpoint *listener, OsInet *r, Endpoint **out) {
     Endpoint *s = reserve(r->operation);
     if (!s)
         return -ENOBUFS;
-    ip_addr_t ip = {lwip_htonl(r->address)};
+    ip_addr_t ip=requestIp(r);
     err_t e = ERR_MEM;
     if (s->kind == OS_UDP) {
         s->udp = udp_new();
@@ -196,7 +212,7 @@ short netPoll(Endpoint *s, short in, short out) {
            (s->udp || (s->tcp && s->connected && tcp_sndbuf(s->tcp)) ? out : 0);
 }
 
-int netIO(Endpoint *s, OsInet *r) {
+int netIO(Endpoint *s, NetRequest *r) {
     IpPoll();
     unsigned op = r->operation;
     if (op == OS_SOCKERR) {
@@ -209,7 +225,7 @@ int netIO(Endpoint *s, OsInet *r) {
     struct udp_pcb *u = s->udp;
     struct tcp_pcb *t = s->tcp;
     void *buf = (void *)r->buffer;
-    ip_addr_t ip = {lwip_htonl(r->address)};
+    ip_addr_t ip=requestIp(r);
     if (op == OS_PEEK || op == OS_RECV) {
         if (s->kind == OS_LISTEN)
             return -EINVAL;
@@ -217,7 +233,7 @@ int netIO(Endpoint *s, OsInet *r) {
             return s->eof ? 0 : -EAGAIN;
         Packet *pkt = s->packets + s->head;
         unsigned n = r->length ? pbuf_copy_partial(pkt->p, buf, r->length, pkt->offset) : 0;
-        r->address = pkt->address;
+        reportIp(r,&pkt->address);
         r->port = pkt->port;
         if (op == OS_RECV) {
             pkt->offset += n;
@@ -237,10 +253,10 @@ int netIO(Endpoint *s, OsInet *r) {
         if (op == OS_PEER && !s->connected)
             return -ENOTCONN;
         if (op == OS_LOCAL) {
-            r->address = lwip_ntohl(u ? u->local_ip.addr : t->local_ip.addr);
+            reportIp(r,u?&u->local_ip:&t->local_ip);
             r->port = u ? u->local_port : t->local_port;
         } else {
-            r->address = lwip_ntohl(u ? u->remote_ip.addr : t->remote_ip.addr);
+            reportIp(r,u?&u->remote_ip:&t->remote_ip);
             r->port = u ? u->remote_port : t->remote_port;
         }
         return 0;
@@ -325,4 +341,53 @@ int netIO(Endpoint *s, OsInet *r) {
         return status(e);
     tcp_output(t);
     return n;
+}
+
+int netSocket(int isUdp,int family,Endpoint **out) {
+    IpEnsure();
+    IpPoll();
+    Endpoint *s=reserve(isUdp?OS_UDP:OS_TCP);
+    if (!s) return -ENOBUFS;
+    if (isUdp) {
+        s->udp=udp_new_ip_type(family==10?IPADDR_TYPE_V6:IPADDR_TYPE_V4);
+        if (s->udp) udp_recv(s->udp,datagram,s);
+    } else {
+        struct tcp_pcb *pcb=tcp_new_ip_type(family==10?IPADDR_TYPE_V6:IPADDR_TYPE_V4);
+        if (pcb) attach(s,pcb);
+    }
+    if (!s->udp && !s->tcp) { netClose(s); return -ENOBUFS; }
+    *out=s;
+    return 0;
+}
+int netBind(Endpoint *s,const NetRequest *r) {
+    ip_addr_t ip=requestIp(r);
+    if (s->udp && !s->udp->local_port) return status(udp_bind(s->udp,&ip,r->port));
+    if (s->kind==OS_TCP && s->tcp && !s->tcp->local_port)
+        return status(tcp_bind(s->tcp,&ip,r->port));
+    return -EINVAL;
+}
+int netListen(Endpoint *s) {
+    if (s->kind!=OS_TCP || !s->tcp || s->tcp->state!=CLOSED) return -EINVAL;
+    if (!s->tcp->local_port) {
+        int err=netBind(s,&(NetRequest){.family=IP_IS_V6_VAL(s->tcp->local_ip)?10:2});
+        if (err) return err;
+    }
+    struct tcp_pcb *listener=tcp_listen(s->tcp);
+    if (!listener) return -ENOBUFS;
+    s->tcp=listener;
+    s->kind=OS_LISTEN;
+    tcp_arg(listener,s);
+    tcp_accept(listener,accepted);
+    return 0;
+}
+int netConnect(Endpoint *s,const NetRequest *r) {
+    ip_addr_t ip=requestIp(r);
+    if (s->udp) {
+        int rc=status(udp_connect(s->udp,&ip,r->port));
+        if (!rc) s->connected=1;
+        return rc;
+    }
+    if (!s->tcp || s->kind!=OS_TCP || s->tcp->state!=CLOSED) return -EINVAL;
+    int rc=status(tcp_connect(s->tcp,&ip,r->port,connected));
+    return rc?rc:-EINPROGRESS;
 }

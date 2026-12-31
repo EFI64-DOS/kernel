@@ -89,7 +89,7 @@ static int unicast(uint32_t ip) {
 
 static int sendQuery(uint32_t server, Query *q, struct udp_pcb **out) {
     if (!unicast(server)) return -EINVAL;
-    ip_addr_t addr = { lwip_htonl(server) };
+    ip_addr_t addr; ip_addr_set_ip4_u32(&addr,lwip_htonl(server));
     struct udp_pcb *pcb = udp_new();
     if (!pcb) return -ENOMEM;
     int rc = -EIO;
@@ -153,11 +153,17 @@ void NtpConfigure(const char *host,int minutes) {
 static void resolvedHost(const char *name,const ip_addr_t *addr,void *id) {
     (void)name;
     if (!syncJob.pending || (uintptr_t)id!=syncJob.ticket) return;
-    if (addr) syncJob.address=lwip_ntohl(ip4_addr_get_u32(addr));
+    if (addr) syncJob.address=lwip_ntohl(ip4_addr_get_u32(ip_2_ip4(addr)));
     if (!syncJob.address) syncJob.result=-EHOSTUNREACH;
 }
 
 static uint32_t online;
+static int automatic=1;
+void NtpAutomatic(int enabled) {
+    automatic=enabled;
+    if (!enabled && syncJob.pending) finishSync(-ECANCELED);
+    if (enabled) online=0; // Let the network poller start or defer until online.
+}
 int NtpStart(const char *host) {
     if (!IpReady()) return -ENETDOWN;
     online=IpAddress(IpActive());
@@ -188,7 +194,7 @@ void NtpPoll(void) {
     if (address!=online) {
         if (syncJob.pending) finishSync(-ENETDOWN);
         online=address;
-        if (address) NtpStart(configured);
+        if (address && automatic) NtpStart(configured);
     }
     if (!syncJob.pending) return;
     uint64_t now=nowNs(CLOCK_MONOTONIC);

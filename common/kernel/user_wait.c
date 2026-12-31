@@ -57,7 +57,7 @@ int UserPoll(uint64_t root,UserFd *files,uintptr_t array,size_t n,int timeout) {
     return rc;
 }
 
-int UserSelect(uint64_t root,UserFd *files,int n,const OsSelect *args) {
+int UserSelectTimed(uint64_t root,UserFd *files,int n,const OsSelect *args,int ns) {
     if (n<0 || n>FD_SETSIZE) return -EINVAL;
     fd_set *ptr[]={(void *)args->read,(void *)args->write,(void *)args->except};
     fd_set set[3]={0};
@@ -67,12 +67,13 @@ int UserSelect(uint64_t root,UserFd *files,int n,const OsSelect *args) {
     if (tv) {
         if (!VmmUserRange(root,(uintptr_t)tv,sizeof *tv,1)) return -EFAULT;
         struct timeval t=*tv;
-        if (t.tv_sec<0 || t.tv_usec<0 || t.tv_usec>=1000000) return -EINVAL;
-        deadline=after(stamp(t.tv_sec,t.tv_usec*1000));
+        if (t.tv_sec<0 || t.tv_usec<0 || t.tv_usec>=(ns?1000000000:1000000)) return -EINVAL;
+        deadline=after(stamp(t.tv_sec,t.tv_usec*(ns?1:1000)));
     }
-    for (int i=0;i<3;i++) if (ptr[i]) {
-        if (!VmmUserRange(root,(uintptr_t)ptr[i],sizeof(fd_set),1)) return -EFAULT;
-        set[i]=*ptr[i];
+    size_t bytes=((n+63)/64)*8;
+    for (int i=0;i<3;i++) if (ptr[i] && bytes) {
+        if (!VmmUserRange(root,(uintptr_t)ptr[i],bytes,1)) return -EFAULT;
+        memcpy(&set[i],ptr[i],bytes);
     }
     struct pollfd list[OS_FD_LIMIT];
     int count=0;
@@ -103,13 +104,17 @@ int UserSelect(uint64_t root,UserFd *files,int n,const OsSelect *args) {
     if (tv) {
         if (!VmmUserRange(root,(uintptr_t)tv,sizeof *tv,1)) return -EFAULT;
         uint64_t t=now(CLOCK_MONOTONIC),left=t>=deadline?0:deadline-t;
-        *tv=(struct timeval){left/SECOND,(left%SECOND)/1000};
+        *tv=(struct timeval){left/SECOND,(left%SECOND)/(ns?1:1000)};
     }
-    if (result>=0) for (int i=0;i<3;i++) if (ptr[i]) {
-        if (!VmmUserRange(root,(uintptr_t)ptr[i],sizeof(fd_set),1)) return -EFAULT;
-        *ptr[i]=set[i];
+    if (result>=0) for (int i=0;i<3;i++) if (ptr[i] && bytes) {
+        if (!VmmUserRange(root,(uintptr_t)ptr[i],bytes,1)) return -EFAULT;
+        memcpy(ptr[i],&set[i],bytes);
     }
     return result;
+}
+
+int UserSelect(uint64_t root,UserFd *files,int n,const OsSelect *args) {
+    return UserSelectTimed(root,files,n,args,0);
 }
 
 // The scheduler cannot preempt kernel code. Compare and enqueue, wake,

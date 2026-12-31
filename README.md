@@ -4,6 +4,11 @@ The x86-64 kernel provides [startup and shell services](common/init/kmain.c), [E
 
 The kernel mounts FAT and [EFS](https://github.com/EFI64-DOS/efs) volumes on DOS drive letters. It probes raw disks, MBR partitions and GPT entries. EFS uses 4096-byte blocks and the existing 512-byte disk callbacks. Rebuild `bootdisk` or `bootiso` after changing `KERNEL.EXE`. See the [shell examples](https://github.com/EFI64-DOS/system#boot-volumes-and-file-commands).
 
+New disk formats reserve 132 KiB for the EFS ordered metadata journal.
+The kernel checks committed metadata before replay and reports the result
+on the serial console and in `dmesg`. Existing unjournaled volumes stay
+mountable. See the EFS README for recovery guarantees and limits.
+
 The boot EFS is mounted first as `C:`. On GPT disks the kernel checks the GPT header and entry CRCs, falls back to the backup copy and matches the boot volume ID to an EFS partition with type GUID `31534645-64ed-4f53-9a18-693850ed82b6`. The preceding ESP supplies installer boot files. The built-in [installer](https://github.com/EFI64-DOS/installer) uses the ncurses port and kernel disk drivers. Select the install option on the source medium. On an installed EFS disk, `setup` launches `/usr/bin/SETUP.EXE` through PATH to add optional programs without partitioning. See the [partitioning and installation guide](https://github.com/EFI64-DOS/system#install-efi64-dos) before changing a disk.
 
 ## Default shell
@@ -236,3 +241,87 @@ root on a disposable writable disk to exercise ownership, mode bits,
 credential inheritance and privileged calls. Start `spin &` as the first
 job, compare two reads of `/proc/stat`, switch to tty2 and run `ps`,
 then return to tty1 and use `kill %1`. The probe never yields voluntarily.
+
+## Linux x86-64 ELF execution
+
+The shared exec path selects the ABI from the file header. EDOS and
+PE32+ keep their MS x64 entry and native syscall conventions. Linux ELF
+images enter with a 16-byte-aligned SysV stack containing argc, argv,
+envp and auxv. The kernel supplies AT_RANDOM from the OS random device,
+so provide RDRAND or virtio-rng. Fork preserves the personality. A
+successful exec selects the new image's personality.
+
+The loader accepts static PIE with relative RELA relocations, or PIE with
+an absolute PT_INTERP path. It maps the designated interpreter separately,
+sets AT_BASE and AT_ENTRY, and starts the interpreter to perform dynamic
+relocations and load dependencies. The tested interpreter is Linux musl.
+Fixed ET_EXEC images must be linked within
+`[0x400000400000, 0x400080000000)`. The usual Linux base of 0x400000
+overlaps supervisor mappings. Program headers must be in a loadable
+segment. Load segments must occupy separate pages. The loader rejects
+writable executable segments, executable stacks and recursive interpreters.
+
+The x86-64 translation table reads RAX and RDI, RSI, RDX, R10, R8, R9.
+It supports file and directory I/O, memory mapping, process creation,
+TLS, clone, futex, signal handlers, masks, alternate signal stacks and
+IPv4 and IPv6 TCP/UDP. Unix stream, datagram and sequenced-packet
+endpoints support socketpair and named bindings. Names are local to the
+running kernel and disappear on close. Filesystem socket inodes and
+ancillary file descriptor passing are unavailable.
+
+Linux signals 32–64 have private thread queues and shared process queues.
+Each queue allows 256 pending records. Lower signal numbers take priority
+and equal numbers retain send order. The kernel supports rt_sigqueueinfo,
+rt_tgsigqueueinfo, rt_sigpending, rt_sigsuspend and rt_sigtimedwait.
+Signal return restores the kernel-owned register snapshot. Nested handlers
+are limited to four levels. Programs depending on modified user contexts,
+arbitrary ioctls or complete Linux session semantics may behave differently.
+
+For glibc testing, install a matching x86-64 interpreter and shared libraries
+on a disposable image at their distribution paths. Build the IPC probe with
+`x86_64-linux-gnu-gcc -fPIE -pie -pthread kernel/tests/linux_ipc.c -o ipc`.
+Run it with executable permissions in the guest. The probe covers PTY
+canonical and raw I/O, Unix socket types, IPv6 UDP loopback and queued
+real-time signals including thread-directed delivery.
+
+Build the optional `linux-bootdisk` target for a developer image containing
+the Linux musl runtime, CPython and native st. See ../cpython/README.md.
+To build the dynamic probe from the workspace after building that target
+
+```sh
+cd cmake-build-debug/linux-ports/python
+./cc ../../../kernel/tests/linux_dynamic.c -o ../dynamic
+```
+
+Copy the probe to /usr/bin/dynamic on a disposable developer disk and
+set mode 0755. Running it should report PT_INTERP, signal, pthread, UDP
+and TCP passes. The network checks use loopback.
+
+### QEMU probes
+
+Run the following from the kernel repository with Clang and ld.lld on
+PATH. Supply a stock x86-64 Linux musl installation built with -fPIC
+for the C probe. Omit the argument to build just the assembly fixtures.
+
+```sh
+src="$PWD"
+out=$(mktemp -d)
+cd "$out"
+"$src/tests/build-elf64.sh" /path/to/linux-musl/lib
+```
+
+Copy elfpie, elffixed, badelf, wxelf, interpelf and linuxc to /bin on
+a disposable guest disk. Set their modes to 0755. Run the following
+from the guest shell.
+
+```sh
+/bin/elfpie hello
+/bin/elffixed hello
+/bin/linuxc
+```
+
+The first two should print `ELF64 PASS` after testing relocation, BSS,
+syscall errors, mmap, fork, wait and rejection of truncated input.
+The C probe checks TLS, clocks, allocation, file I/O and rejection of
+W+X images and a missing interpreter. It prints `Linux musl PASS`
+and replaces itself with native /bin/ls.exe to list /etc.

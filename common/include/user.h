@@ -10,6 +10,7 @@ typedef struct {
     uintptr_t kernelStack;
     UserProcess *process;
 } ThreadSpace;
+void UserBootNetwork(void);
 int UserStartInit(void);
 int UserStartShell(void);
 int ShellCommand(char *line);
@@ -42,5 +43,6 @@ int IsDosExecutable(const char *path);
 int RunDosArgv(int argc, char *const *argv, int programIndex);
 int UserRaw(void);
 void UserTimer(uint64_t *frame,const void *fx);
+void UserException(uint64_t *frame,const void *fx,uint64_t address);
 void UserFault(unsigned vector, uint64_t error, uint64_t rip, uint64_t address);
 #endif
