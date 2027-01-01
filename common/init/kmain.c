@@ -417,6 +417,13 @@ static int quietBoot;
 // Apply options before heap, keyboard and CPU initialization can log.
 void KernelConsoleInit(const BootInfo *info) {
     ConsoleInit(info);
+    static const char banner[] =
+        "    _____________________ __ __        ____  ____  _____\n"
+        "   / ____/ ____/  _/ ___// // /       / __ \\/ __ \\/ ___/\n"
+        "  / __/ / /_   / // __ \\/ // /_______/ / / / / / / /\\__ \\ \n"
+        " / /___/ __/ _/ // /_/ /__  __/_____/ /_/ / /_/ /___/ / \n"
+        "/_____/_/   /___/\\____/  /_/       /_____/\\____//____/  \n\n";
+    ConsoleWrite(banner, sizeof(banner) - 1);
     if (!info || info->Magic!=BOOTINFO_MAGIC) return;
     const BootCommands *startup=&info->Startup;
     for (unsigned i=0; startup->count<=BOOT_LINES && i<startup->count; ++i)
