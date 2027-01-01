@@ -329,6 +329,8 @@ static intptr_t linux_syscall(UserProcess *p,uintptr_t nr,const ArchSyscallFrame
         struct { struct utsname info; char domain[65]; } uts={0};
         uname(&uts.info);
         strcpy(uts.info.sysname,"Linux");
+        /* glibc checks the emulated Linux kernel ABI floor at startup. */
+        strcpy(uts.info.release,"3.2.0-efi64dos");
         if (!VmmUserRange(p->root,a,sizeof uts,1)) return -14;
         memcpy((void *)a,&uts,sizeof uts);
         return 0;
